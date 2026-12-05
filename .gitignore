@@ -1,0 +1,9 @@
+# Build output (publish app zips on the GitHub Releases page instead)
+Build/
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+
+# macOS
+.DS_Store
