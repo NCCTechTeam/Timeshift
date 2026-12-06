@@ -25,7 +25,22 @@ final class PlaybackEngine: NSObject, DLPlayoutDelegate {
     private(set) var outputName = "Preview only"
     private(set) var outputError: String?
 
-    init(session: SessionInfo, mirror: SegmentMirror, preview: PreviewSink) {
+    // Captions
+    private var captions: [Caption] = []
+    private var captionStyle = CaptionStyle()
+    private var styleVersion = 0
+    private var burnIn = false
+    private let compositor = V210CaptionCompositor()
+    private var keyOutput: DLPlayout?
+    private var keyCacheKey = ""
+    private var keyCacheBuffer: CVPixelBuffer?
+    private var keyTransparent: CVPixelBuffer?
+    private(set) var keyOutputDescription = ""
+
+    /// Called with each frame's audio as it is shown (for local monitoring).
+    var onAudio: (([Int32]) -> Void)?
+
+    init(session: SessionInfo, mirror: SegmentSource, preview: PreviewSink) {
         self.session = session
         self.preview = preview
         self.reader = FrameReader(mirror: mirror, frameDuration: session.frameDuration, timeScale: session.timeScale)
@@ -74,26 +89,80 @@ final class PlaybackEngine: NSObject, DLPlayoutDelegate {
         seek(to: target)
     }
 
+    // MARK: Captions (any thread)
+
+    func setCaptions(_ list: [Caption]) {
+        lock.withLock { captions = list }
+    }
+
+    func setCaptionStyle(_ style: CaptionStyle) {
+        lock.withLock {
+            if style != captionStyle {
+                captionStyle = style
+                styleVersion += 1
+            }
+        }
+    }
+
+    func setBurnIn(_ value: Bool) {
+        lock.withLock { burnIn = value }
+    }
+
+    private func activeCaption(at frame: Int) -> (caption: Caption, key: String, style: CaptionStyle)? {
+        lock.withLock {
+            guard let caption = CaptionTrack.active(in: captions, at: frame) else { return nil }
+            return (caption, "\(caption.id)|\(caption.text)|\(styleVersion)", captionStyle)
+        }
+    }
+
     // MARK: Output selection
 
-    func startOutput(deviceID: String) throws {
+    /// Starts SDI program output, plus (optionally) caption key + fill on a second device.
+    func startOutput(deviceID: String, keyDeviceID: String? = nil) throws {
         stopOutput()
         guard let output = DLPlayout(deviceIdentifier: deviceID) else {
             throw NSError(domain: "Player", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "That output device isn't available."])
         }
         try output.enable(withDisplayMode: session.displayMode, audioChannels: Timeshift.deckLinkAudioChannels)
+
+        var key: DLPlayout?
+        if let keyDeviceID {
+            guard keyDeviceID != deviceID, let keyDevice = DLPlayout(deviceIdentifier: keyDeviceID) else {
+                output.stop()
+                throw NSError(domain: "Player", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                    "Choose a different device for the caption key + fill than for the program output."])
+            }
+            do {
+                try keyDevice.enableExternalKey(withDisplayModes: VideoModes.keyCandidates(for: session.displayMode))
+            } catch {
+                output.stop()
+                throw error
+            }
+            key = keyDevice
+            keyTransparent = CaptionRenderer.keyFrame(nil, width: keyDevice.frameWidth, height: keyDevice.frameHeight)
+            keyCacheKey = ""
+            keyCacheBuffer = nil
+            keyOutputDescription = "Caption key + fill on \(keyDevice.deviceName) at \(keyDevice.frameWidth)×\(keyDevice.frameHeight)"
+        } else {
+            keyOutputDescription = ""
+        }
+
         output.delegate = self
         stopPreviewTimer()
         lock.withLock {
             inFlight.removeAll()
             outputSlot = 0
         }
+        keyOutput = key
         for _ in 0..<targetBuffered { scheduleOne(on: output) }
         do {
+            try key?.startPlayback()
             try output.startPlayback()
         } catch {
+            key?.stop()
             output.stop()
+            keyOutput = nil
             startPreviewTimer()
             throw error
         }
@@ -104,6 +173,11 @@ final class PlaybackEngine: NSObject, DLPlayoutDelegate {
     }
 
     func stopOutput() {
+        if let key = keyOutput {
+            keyOutput = nil
+            key.stop()
+        }
+        keyOutputDescription = ""
         guard let output = playout else { return }
         playout = nil
         output.delegate = nil
@@ -121,6 +195,7 @@ final class PlaybackEngine: NSObject, DLPlayoutDelegate {
         if let shown {
             lock.withLock { displayed = shown.index }
             preview.submit(shown.pixelBuffer)
+            onAudio?(shown.audio)
         }
         var guardCount = 0
         while playout.bufferedFrameCount < targetBuffered && guardCount < Int(targetBuffered) {
@@ -131,11 +206,34 @@ final class PlaybackEngine: NSObject, DLPlayoutDelegate {
 
     private func scheduleOne(on output: DLPlayout) {
         guard let frame = nextOutputFrame() else { return }
+        let caption = activeCaption(at: frame.index)
+        var video = frame.pixelBuffer
+        if lock.withLock({ burnIn }), let caption,
+           let burned = compositor.composite(frame.pixelBuffer, caption: caption.caption.text,
+                                             key: caption.key, style: caption.style) {
+            video = burned
+        }
         let ok = frame.audio.withUnsafeBufferPointer { audio in
-            output.scheduleFrame(frame.pixelBuffer, audio: audio.baseAddress,
+            output.scheduleFrame(video, audio: audio.baseAddress,
                                  audioSampleFrames: frame.audio.count / Timeshift.deckLinkAudioChannels)
         }
+        // The preview shows the clean frame; the Player draws captions over it on screen.
         if ok { lock.withLock { inFlight.append(frame) } }
+
+        if let keyOutput, let keyFrame = keyBuffer(for: caption, output: keyOutput) {
+            _ = keyOutput.scheduleFrame(keyFrame, audio: nil, audioSampleFrames: 0)
+        }
+    }
+
+    /// Full-frame BGRA fill + key for the caption (or transparent), cached until the caption changes.
+    private func keyBuffer(for caption: (caption: Caption, key: String, style: CaptionStyle)?, output: DLPlayout) -> CVPixelBuffer? {
+        guard let caption else { return keyTransparent }
+        if caption.key == keyCacheKey, let keyCacheBuffer { return keyCacheBuffer }
+        let graphic = CaptionRenderer.render(caption.caption.text, frameWidth: output.frameWidth,
+                                             frameHeight: output.frameHeight, style: caption.style)
+        keyCacheBuffer = CaptionRenderer.keyFrame(graphic, width: output.frameWidth, height: output.frameHeight)
+        keyCacheKey = caption.key
+        return keyCacheBuffer ?? keyTransparent
     }
 
     // MARK: Frame selection
@@ -181,6 +279,7 @@ final class PlaybackEngine: NSObject, DLPlayoutDelegate {
             guard let self, let frame = self.nextOutputFrame() else { return }
             self.lock.withLock { self.displayed = frame.index }
             self.preview.submit(frame.pixelBuffer)
+            self.onAudio?(frame.audio)
         }
         timer.resume()
         self.timer = timer
@@ -189,5 +288,26 @@ final class PlaybackEngine: NSObject, DLPlayoutDelegate {
     private func stopPreviewTimer() {
         timer?.cancel()
         timer = nil
+    }
+}
+
+/// DeckLink display-mode codes used to pick a key + fill format.
+enum VideoModes {
+    private static func code(_ text: String) -> UInt32 {
+        text.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
+    }
+
+    /// The recording's own mode first, then the 1080p mode at the same frame rate
+    /// (the ATEM Constellation's inputs convert HD up to Ultra HD).
+    static func keyCandidates(for mode: UInt32) -> [NSNumber] {
+        let hdFor4K: [String: String] = [
+            "4k23": "23ps", "4k24": "24ps", "4k25": "Hp25", "4k29": "Hp29", "4k30": "Hp30",
+            "4k50": "Hp50", "4k59": "Hp59", "4k60": "Hp60",
+        ]
+        var candidates = [NSNumber(value: mode)]
+        for (uhd, hd) in hdFor4K where code(uhd) == mode {
+            candidates.append(NSNumber(value: code(hd)))
+        }
+        return candidates
     }
 }

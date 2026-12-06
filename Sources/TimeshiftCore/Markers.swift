@@ -1,6 +1,27 @@
 import Foundation
 import SwiftUI
 import AppKit
+import IOKit
+
+/// Identifies this Mac (the same for the Recorder and the Player on one computer).
+public enum MachineIdentity {
+    public static let id: String = {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        defer { IOObjectRelease(service) }
+        if service != 0,
+           let value = IORegistryEntryCreateCFProperty(service, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? String {
+            return value
+        }
+        // Fallback: a random ID kept for this app.
+        if let saved = UserDefaults.standard.string(forKey: "machineID") { return saved }
+        let made = UUID().uuidString
+        UserDefaults.standard.set(made, forKey: "machineID")
+        return made
+    }()
+
+    public static let name: String = Host.current().localizedName ?? "Mac"
+}
 
 /// A cue marker on a recording. Stored by the Recorder and shared with every Player.
 public struct Marker: Codable, Identifiable, Hashable {
@@ -9,16 +30,19 @@ public struct Marker: Codable, Identifiable, Hashable {
     public var label: String
     public var color: String
     public var author: String
+    /// The Mac that added the marker (nil for markers from Companion). Only that Mac can rename it.
+    public var authorID: String?
     public var createdAt: Date
     public var updatedAt: Date
 
     public init(id: String = UUID().uuidString, frame: Int, label: String, color: String, author: String,
-                createdAt: Date = Date(), updatedAt: Date = Date()) {
+                authorID: String? = nil, createdAt: Date = Date(), updatedAt: Date = Date()) {
         self.id = id
         self.frame = frame
         self.label = label
         self.color = color
         self.author = author
+        self.authorID = authorID
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -120,6 +144,8 @@ public struct MarkerPanel: View {
     let nominalFPS: Int
     let session: SessionInfo?
     let canAdd: Bool
+    let canDelete: Bool
+    let canRename: (Marker) -> Bool
     let addHint: String
     let onAddPreset: (MarkerPreset) -> Void
     let onAddCustom: (String, String) -> Void
@@ -136,7 +162,8 @@ public struct MarkerPanel: View {
     @State private var renameText = ""
 
     public init(markers: [Marker], presets: [MarkerPreset], nominalFPS: Int, session: SessionInfo?,
-                canAdd: Bool, addHint: String,
+                canAdd: Bool, canDelete: Bool = true, canRename: @escaping (Marker) -> Bool = { _ in true },
+                addHint: String,
                 onAddPreset: @escaping (MarkerPreset) -> Void,
                 onAddCustom: @escaping (String, String) -> Void,
                 onRename: @escaping (Marker, String) -> Void,
@@ -149,6 +176,8 @@ public struct MarkerPanel: View {
         self.nominalFPS = nominalFPS
         self.session = session
         self.canAdd = canAdd
+        self.canDelete = canDelete
+        self.canRename = canRename
         self.addHint = addHint
         self.onAddPreset = onAddPreset
         self.onAddCustom = onAddCustom
@@ -186,12 +215,6 @@ public struct MarkerPanel: View {
                 }
                 ForEach(markers.sorted(by: { $0.frame > $1.frame })) { marker in
                     HStack(spacing: 8) {
-                        Circle().fill(MarkerColor.color(marker.color)).frame(width: 10, height: 10)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(marker.label).lineLimit(1)
-                            Text(detail(for: marker)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer()
                         if let onJump {
                             Button { onJump(marker) } label: { Image(systemName: "arrow.right.circle") }
                                 .buttonStyle(.borderless)
@@ -202,10 +225,19 @@ public struct MarkerPanel: View {
                             renaming = marker
                         } label: { Image(systemName: "pencil") }
                             .buttonStyle(.borderless)
-                            .help("Rename")
-                        Button { onDelete(marker) } label: { Image(systemName: "trash") }
-                            .buttonStyle(.borderless)
-                            .help("Delete")
+                            .help(canRename(marker) ? "Rename" : "Only the computer that added this marker can rename it")
+                            .disabled(!canRename(marker))
+                        Circle().fill(MarkerColor.color(marker.color)).frame(width: 10, height: 10)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(marker.label).lineLimit(1)
+                            Text(detail(for: marker)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        if canDelete {
+                            Button { onDelete(marker) } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                                .help("Delete")
+                        }
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) { onJump?(marker) }

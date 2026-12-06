@@ -20,6 +20,9 @@ final class SegmentMirror {
         self.sessionID = session.id
         self.folder = cacheRoot.appendingPathComponent(session.id, isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Mark cache folders so "Open Folder…" never mistakes a partial download for a recording.
+        FileManager.default.createFile(atPath: cacheRoot.appendingPathComponent(FolderSource.cacheMarker).path, contents: Data())
+        FileManager.default.createFile(atPath: folder.appendingPathComponent(FolderSource.cacheMarker).path, contents: Data())
         loadLocalIndex()
     }
 

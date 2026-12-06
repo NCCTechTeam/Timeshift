@@ -6,6 +6,7 @@ public struct HTTPRequest {
     public let path: String
     public let pathComponents: [String]
     public let query: [String: String]
+    public let body: Data
 }
 
 public enum HTTPResponse {
@@ -87,7 +88,17 @@ public final class HTTPServer {
             if let data { buffer.append(data) }
             if let range = buffer.range(of: Data("\r\n\r\n".utf8)) {
                 let head = String(decoding: buffer[buffer.startIndex..<range.lowerBound], as: UTF8.self)
-                self.respond(on: connection, head: head)
+                let bodyStart = range.upperBound
+                let expected = Self.contentLength(in: head)
+                let received = buffer.count - (bodyStart - buffer.startIndex)
+                if received >= expected || isComplete || error != nil {
+                    let body = Data(buffer[bodyStart..<min(buffer.endIndex, bodyStart + expected)])
+                    self.respond(on: connection, head: head, body: body)
+                } else if expected > 16 * 1024 * 1024 {
+                    connection.cancel()
+                } else {
+                    self.receive(on: connection, buffer: buffer)
+                }
             } else if isComplete || error != nil || buffer.count > 64 * 1024 {
                 connection.cancel()
             } else {
@@ -96,7 +107,17 @@ public final class HTTPServer {
         }
     }
 
-    private func respond(on connection: NWConnection, head: String) {
+    private static func contentLength(in head: String) -> Int {
+        for line in head.split(separator: "\r\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
+                return Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
+            }
+        }
+        return 0
+    }
+
+    private func respond(on connection: NWConnection, head: String, body: Data) {
         let requestLine = head.split(separator: "\r\n", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else {
@@ -115,7 +136,8 @@ public final class HTTPServer {
         let request = HTTPRequest(method: method,
                                   path: path,
                                   pathComponents: path.split(separator: "/").map { $0.removingPercentEncoding ?? String($0) },
-                                  query: query)
+                                  query: query,
+                                  body: body)
         let response = (method == "GET" || method == "POST") ? handler(request) : .error(405, "Method not allowed")
         send(response, on: connection)
     }
@@ -149,8 +171,10 @@ public final class HTTPServer {
             "Content-Length: \(body.count)\r\n" +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n"
-        connection.send(content: Data(header.utf8), isComplete: false, completion: .idempotent)
-        connection.send(content: body, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+        // Send headers and body as one message; split sends can leave the body stuck.
+        var payload = Data(header.utf8)
+        payload.append(body)
+        connection.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }

@@ -14,6 +14,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL supportsCapture;
 @property (nonatomic, readonly) BOOL supportsPlayback;
 @property (nonatomic, readonly) NSInteger maxAudioChannels;
+/// YES if this output can send fill + key on two connectors (for a switcher to key).
+@property (nonatomic, readonly) BOOL supportsExternalKeying;
 @end
 
 /// A video mode (e.g. 2160p29.97).
@@ -87,6 +89,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)scheduleFrame:(CVPixelBufferRef)pixelBuffer
                 audio:(nullable const int32_t *)audio
     audioSampleFrames:(NSInteger)audioSampleFrames NS_SWIFT_NAME(scheduleFrame(_:audio:audioSampleFrames:));
+/// Enables BGRA fill + key output (no audio) using the first of `displayModes` the device supports.
+/// Frames passed to scheduleFrame must then be 32BGRA, premultiplied, at frameWidth x frameHeight.
+- (BOOL)enableExternalKeyWithDisplayModes:(NSArray<NSNumber *> *)displayModes error:(NSError **)error
+    NS_SWIFT_NAME(enableExternalKey(withDisplayModes:));
+@property (nonatomic, readonly) uint32_t activeDisplayMode;
+@property (nonatomic, readonly) NSInteger frameWidth;
+@property (nonatomic, readonly) NSInteger frameHeight;
+
 /// Starts scheduled playback after some frames have been queued (preroll).
 - (BOOL)startPlayback:(NSError **)error NS_SWIFT_NAME(startPlayback());
 - (void)stop;

@@ -57,31 +57,25 @@ final class MarkerSync {
     // MARK: Changes (main thread)
 
     func addMarker(label: String, color: String, frame: Int) {
-        let marker = Marker(frame: frame, label: label, color: MarkerColor.normalized(color), author: author)
+        let marker = Marker(frame: frame, label: label, color: MarkerColor.normalized(color), author: author,
+                            authorID: MachineIdentity.id)
         lock.withLock {
             markers.append(marker)
             pending.append(PendingChange(path: "api/markers/add", parameters: [
                 "session": sessionID, "id": marker.id, "label": label, "color": marker.color,
-                "frame": String(frame), "author": author,
+                "frame": String(frame), "author": author, "authorID": MachineIdentity.id,
             ]))
         }
         kick()
     }
 
     func rename(_ marker: Marker, to label: String) {
+        guard marker.authorID == MachineIdentity.id else { return }
         lock.withLock {
             if let index = markers.firstIndex(where: { $0.id == marker.id }) { markers[index].label = label }
             pending.append(PendingChange(path: "api/markers/update",
-                                         parameters: ["session": sessionID, "id": marker.id, "label": label]))
-        }
-        kick()
-    }
-
-    func delete(_ marker: Marker) {
-        lock.withLock {
-            markers.removeAll { $0.id == marker.id }
-            pending.append(PendingChange(path: "api/markers/delete",
-                                         parameters: ["session": sessionID, "id": marker.id]))
+                                         parameters: ["session": sessionID, "id": marker.id, "label": label,
+                                                      "authorID": MachineIdentity.id]))
         }
         kick()
     }

@@ -175,7 +175,7 @@ final class SegmentReader {
 
 /// Background decoder that keeps a small queue of upcoming frames, crossing segment boundaries.
 final class FrameReader {
-    private let mirror: SegmentMirror
+    private let mirror: SegmentSource
     private let frameDuration: Int64
     private let timeScale: Int64
     private let condition = NSCondition()
@@ -188,7 +188,7 @@ final class FrameReader {
     private var waitingForMedia = false
     private var lastError: String?
 
-    init(mirror: SegmentMirror, frameDuration: Int64, timeScale: Int64) {
+    init(mirror: SegmentSource, frameDuration: Int64, timeScale: Int64) {
         self.mirror = mirror
         self.frameDuration = frameDuration
         self.timeScale = timeScale

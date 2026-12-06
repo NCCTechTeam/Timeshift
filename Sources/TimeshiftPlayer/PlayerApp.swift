@@ -9,7 +9,7 @@ struct PlayerApp: App {
     var body: some Scene {
         WindowGroup("Timeshift Player") {
             PlayerView(model: model)
-                .frame(minWidth: 1000, minHeight: 720)
+                .frame(minWidth: 1000, minHeight: 780)
         }
         .windowResizability(.contentMinSize)
         .commands {
@@ -26,6 +26,8 @@ struct PlayerApp: App {
                 Button("Next Marker  (])") { model.nextMarker() }
                 Button("Add Marker  (M)") { model.addMarker(label: "Marker", color: "blue") }
                 Divider()
+                Button("Go to Time…") { model.goToFocusRequest += 1 }
+                    .keyboardShortcut("g", modifiers: [.command])
                 Button("Go to Start  (Home)") { model.goToStart() }
                 Button("Go to \(model.jumpMinutes) Minutes Behind Live") { model.goBehindLive() }
                     .keyboardShortcut("l", modifiers: [.command])
@@ -36,15 +38,21 @@ struct PlayerApp: App {
 
 struct PlayerView: View {
     @ObservedObject var model: PlayerModel
+    @State private var sidebar = "markers"
+    @State private var goToText = ""
+    @State private var goToMessage = ""
+    @FocusState private var goToFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             topBar
+                .onChange(of: model.goToFocusRequest) { _ in goToFocused = true }
             statusLine
             Divider()
             HSplitView {
             VStack(spacing: 12) {
                 PreviewView(sink: model.preview)
+                    .overlay(CaptionOverlay(caption: model.activeCaption, style: model.captionStyle))
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .topTrailing) {
@@ -71,6 +79,8 @@ struct PlayerView: View {
 
                 transport
 
+                AudioMonitorBar(model: model)
+
                 if !model.statusText.isEmpty {
                     Text(model.statusText)
                         .font(.callout)
@@ -81,21 +91,37 @@ struct PlayerView: View {
             .padding()
             .frame(minWidth: 640)
 
+            VStack(alignment: .leading, spacing: 8) {
+            Picker("", selection: $sidebar) {
+                Text("Markers").tag("markers")
+                Text("Captions").tag("captions")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            if sidebar == "captions" {
+                CaptionPanel(model: model)
+            } else {
             MarkerPanel(markers: model.markers,
                         presets: model.presets,
                         nominalFPS: model.currentSession?.nominalFPS ?? 30,
                         session: model.currentSession,
-                        canAdd: model.currentSession != nil,
-                        addHint: "Keys 1–9 or M add at the playhead",
+                        canAdd: model.canEdit,
+                        canDelete: false,
+                        canRename: { $0.authorID == MachineIdentity.id },
+                        addHint: model.canEdit ? "Keys 1–9 or M add at the playhead"
+                            : (model.playingDownloads ? "Read-only on a downloaded copy"
+                               : (model.folderMode ? "Read-only while this recording is in progress" : "")),
                         onAddPreset: { model.addMarker(preset: $0) },
                         onAddCustom: { model.addMarker(label: $0, color: $1) },
                         onRename: { model.renameMarker($0, to: $1) },
-                        onDelete: { model.deleteMarker($0) },
+                        onDelete: { _ in },   // only the Recorder can delete markers
                         onJump: { model.jump(to: $0) },
                         onCreatePreset: { model.createPreset(label: $0, color: $1) },
                         onDeletePreset: { model.deletePreset($0) })
+            }
+            }
                 .padding()
-                .frame(minWidth: 300, idealWidth: 340, maxWidth: 440)
+                .frame(minWidth: 320, idealWidth: 380, maxWidth: 480)
             }
         }
     }
@@ -119,6 +145,10 @@ struct PlayerView: View {
                 .frame(width: 200)
                 .onSubmit { model.connectManual() }
             Button("Connect") { model.connectManual() }
+            Button { model.chooseFolder() } label: { Label("Open Folder…", systemImage: "folder") }
+                .help("Play recordings straight from a folder, without the Recorder running")
+            Button { model.openDownloads() } label: { Label("Downloaded", systemImage: "arrow.down.circle") }
+                .help("Play recordings this Player has already downloaded. No Recorder or network needed.")
 
             Picker("Recording", selection: Binding(get: { model.selectedSessionID ?? "" },
                                                    set: { if !$0.isEmpty { model.openSession($0) } })) {
@@ -178,6 +208,26 @@ struct PlayerView: View {
                 Text(model.timecode(model.positionFrame))
                     .font(.system(size: 34, weight: .medium, design: .monospaced))
                 Text(model.wallClockText).font(.callout).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Button { model.step(-1) } label: { Label("1 frame", systemImage: "chevron.left") }
+                        .help("Back 1 frame (←)")
+                    Button { model.step(1) } label: {
+                        HStack(spacing: 4) { Text("1 frame"); Image(systemName: "chevron.right") }
+                    }
+                    .help("Forward 1 frame (→)")
+                    TextField("Go to: 1:23:45, 1:23.12 (frames) or 10:15 AM", text: $goToText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 280)
+                        .focused($goToFocused)
+                        .onSubmit(goTo)
+                    Button("Go", action: goTo)
+                        .disabled(goToText.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                .controlSize(.small)
+                .disabled(model.currentSession == nil)
+                if !goToMessage.isEmpty {
+                    Text(goToMessage).font(.caption).foregroundStyle(.orange)
+                }
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
@@ -187,6 +237,18 @@ struct PlayerView: View {
                 Text("Recorded \(model.timecode(model.recordedFrames))  ·  Downloaded \(model.timecode(model.downloadedFrames))")
                     .font(.caption).foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private func goTo() {
+        let text = goToText.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        if let problem = model.goTo(text) {
+            goToMessage = problem
+        } else {
+            goToMessage = ""
+            goToText = ""
+            goToFocused = false
         }
     }
 
@@ -286,5 +348,19 @@ struct TimelineBar: View {
                     }
             )
         }
+    }
+}
+
+/// The Player's monitor row (meters + local mute buttons).
+struct AudioMonitorBar: View {
+    @ObservedObject var model: PlayerModel
+
+    var body: some View {
+        MonitorBar(levels: model.monitorLevels, muted: model.monitorMuted,
+                   enabled: $model.monitorEnabled, mono: $model.monitorMono, volume: $model.monitorVolume,
+                   note: "SDI output always carries all 8 channels.",
+                   onToggle: { model.toggleMonitorChannel($0) },
+                   onSolo: { model.soloMonitorChannel($0) },
+                   onAll: { model.setAllMonitorChannels(on: $0) })
     }
 }

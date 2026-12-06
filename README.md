@@ -35,6 +35,7 @@ Both Macs need Blackmagic Desktop Video installed.
 ## Use
 
 1. **Recorder Mac:** Open Timeshift Recorder and choose the input. When the format badge shows the signal, press **Record** (⌘R). Recordings go to `~/Movies/Timeshift Recordings` unless you change the folder.
+   Type a **Recording name** first (for example "Sunday 9am") and it becomes part of the folder name, such as `2026-12-06 09.00.00 - Sunday 9am`. The name also shows in both apps' recording lists.
 2. **Player Mac:** Open Timeshift Player. It connects to the first Recorder it finds. You can also type the Recorder's IP address. The newest recording is selected automatically.
 3. Choose the DeckLink output and press **Start Output**. The SDI output runs continuously. When paused, it holds the current frame and outputs silent audio.
 4. Transport keys:
@@ -44,8 +45,30 @@ Both Macs need Blackmagic Desktop Video installed.
    - **Home:** go to the start
    - **⌘L:** go to *N* minutes behind live
    - **[ / ]:** previous or next marker
+   - **⌘G:** jump to a typed time
+5. **Go to a time:** Type in the field under the timecode and press Return. Colons separate time, and a period adds frames:
+   - `1:23:45` is 1 hour, 23 minutes, 45 seconds.
+   - `1:23` is 1 minute, 23 seconds.
+   - `90` is 90 seconds.
+   - `1:23.12` is 1 minute, 23 seconds, 12 frames.
+   - `1:23:45.12` adds 12 frames to 1:23:45.
+   - `0:01:23:12` is a full timecode, as shown on the display.
+   - `10:15 AM` is a time of day. The **1 frame** buttons beside it step one frame back or forward.
 
 Single-key shortcuts don't fire while you're typing in a text field.
+
+## Playing from a folder
+
+The Player doesn't need the Recorder running to play a recording. Click **Open Folder…** and choose the Recorder's `Timeshift Recordings` folder, or a single recording's folder, on this Mac, an external drive or a network share. The Player reads the segments in place without copying them. If the folder is on the same Mac as a recording in progress, the Player follows it as it grows.
+
+In folder mode you can add and rename markers, edit captions and manage presets. Changes are saved straight into the recording's folder, and the Recorder picks them up the next time it uses that recording. A recording that's still in progress is read-only in folder mode, because the Recorder owns it. Connect to the Recorder to edit a recording in progress.
+
+## Playing downloaded copies (record Saturday, play Sunday)
+
+Every recording a Player plays from the Recorder is also kept on that Player Mac, in `~/Movies/Timeshift Player Cache`. To replay it later, even with the Recorder off or unreachable, click **Downloaded** on the Player.
+
+- **Make sure the copy is complete.** On Saturday, keep the Player connected with the recording selected until **Downloaded** matches **Recorded**. If a copy is incomplete, the Player says so, and connecting to the Recorder again finishes it.
+- **Read-only.** Markers and captions on a downloaded copy can't be edited, because the copy is refreshed from the Recorder on the next connection.
 
 ## Markers
 
@@ -55,7 +78,7 @@ Anyone can add a marker:
 - **On any Player:** markers go at the playhead.
 - **From Companion:** see below.
 
-Markers and presets are stored on the Recorder and appear on every Player within about a second. They show as colored ticks on the timeline and in the marker list, where you can jump to, rename or delete them.
+Markers and presets are stored on the Recorder and appear on every Player within about a second. They show as colored ticks on the timeline and in the marker list, where you can jump to or rename them. **Only the Recorder can delete markers.** A marker can only be renamed on the computer that added it, and the Recorder can also rename markers added from Companion.
 
 - **Adding markers:** Click a preset button, press **1–9** for the first nine presets, press **M** for a plain marker, or type a custom label.
 - **Presets:** Use **Edit Presets…** to add or remove presets. The changes are shared by every app.
@@ -93,6 +116,39 @@ Add Companion's Blackmagic ATEM connection, then create a Companion **Trigger** 
 - After a show, **Export…** in the Recorder joins a recording's segments into one .mov without re-encoding.
 - If the input format changes during a recording, the recording stops so it can't produce a broken file. Press Record again to start a new recording.
 - Storage: quality-based encoding uses fewer bits on static shots, so the size depends on the content. The worst case on the High setting (70 Mbps ceiling plus 8 channels of 24-bit audio) is about 36 GB per hour, and typical stage content should come in well under that. While recording, the Recorder shows the actual average data rate and how many hours of free space are left.
+
+## Audio monitoring
+
+Both apps have 8 channel meters with a monitor. The Recorder's is under its preview and plays the incoming SDI audio live. The Player's is under the transport controls and plays the program audio in sync with the picture. **Monitor** plays the program audio on the Mac's current sound output (speakers, headphones or whatever is selected in System Settings).
+
+- Click a channel number to mute or unmute it **in the monitor only**. Option-click to hear just that channel.
+- Odd channels play on the left and even on the right. Turn on **Mono** to hear every channel in both ears.
+- Muting never affects the recording or the SDI output. All 8 channels are always recorded and played out.
+
+## Captions
+
+Captions are a track on the recording. Like markers, they're stored on the Recorder and shared with every Player. They're edited in the Player's **Captions** tab.
+
+- **Import SRT:** Choose what the SRT's 00:00:00 lines up with: the start of the recording, the playhead, or a time of day (for example, when Live Captions started). You can also shift everything by a number of seconds.
+- **Live editing:**
+  - Click a caption's text to change it.
+  - The ⇥ and ⇤ buttons set its start or end to the playhead.
+  - Add new captions at the playhead.
+  - Shift all captions by half a second at a time.
+  - Edits reach every Player within about a second, so you can fix captions before that part plays out.
+- **Export SRT** saves the corrected captions.
+- **Preview:** The Player's preview always shows the current caption.
+
+### Caption outputs
+
+- **Burn into the program output:** The caption is drawn onto the 10-bit picture that goes out the program DeckLink, in the classic lower-third style. Size, position and box opacity are under **Look**.
+- **Key + fill:** The caption is sent on a second DeckLink output as fill and key, for the ATEM to key over the program. The program output stays clean.
+  - **Device:** Choose a device other than the program output. In Blackmagic Desktop Video Setup, give it a profile that pairs a fill and key connector.
+  - **Format:** It uses the recording's format when the device supports keying in that format. Otherwise it falls back to 1080p at the same frame rate, and the ATEM Constellation's inputs convert HD up.
+  - **In the ATEM:** Turn on **Pre Multiplied Key** for that keyer.
+  - **Cards:** A DeckLink 8K Pro can do both the 4K program and the key. A Duo 2 or Quad 2 can carry the key at 1080p but can't play the 4K program.
+
+Embedded closed captions (CEA-608/708) aren't supported. SDI-to-HDMI converters and TVs drop them, so they wouldn't reach the screens.
 
 ## License
 

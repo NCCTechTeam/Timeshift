@@ -9,6 +9,11 @@ final class SessionStore {
     private var published: [String: [SegmentInfo]] = [:]
     private var finishedOutOfOrder: [String: [Int: SegmentInfo]] = [:]
     private var markerStore: [String: [Marker]] = [:]
+    private var captionStore: [String: [Caption]] = [:]
+    private var captionRevision: [String: Int] = [:]
+    /// Last-seen modification dates of markers.json / captions.json, to notice edits made
+    /// by a Player in folder mode.
+    private var annotationDates: [String: (markers: Date?, captions: Date?)] = [:]
     private var presets: [MarkerPreset] = []
 
     init(root: URL) {
@@ -119,6 +124,11 @@ final class SessionStore {
                 // Keep only segments whose files actually exist.
                 list = decoded.filter { fm.fileExists(atPath: folder.appendingPathComponent($0.fileName).path) }
             }
+            if let leftovers = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                for file in leftovers where file.lastPathComponent.hasSuffix(".writing.mov") {
+                    try? fm.removeItem(at: file)   // unfinished segment from a crash or forced quit
+                }
+            }
             if info.isRecording {
                 // The app quit or crashed mid-recording: close the session at its last good segment.
                 info.isRecording = false
@@ -129,6 +139,11 @@ final class SessionStore {
             info.recordedFrames = max(info.recordedFrames, info.publishedFrames)
             sessions[info.id] = info
             published[info.id] = list
+            if let captionData = try? Data(contentsOf: folder.appendingPathComponent("captions.json")),
+               let decoded = try? Timeshift.jsonDecoder.decode([Caption].self, from: captionData) {
+                captionStore[info.id] = decoded
+                captionRevision[info.id] = 1
+            }
             if let markerData = try? Data(contentsOf: folder.appendingPathComponent("markers.json")),
                let decoded = try? Timeshift.jsonDecoder.decode([Marker].self, from: markerData) {
                 markerStore[info.id] = decoded
@@ -147,6 +162,7 @@ final class SessionStore {
     }
 
     func markers(_ id: String) -> [Marker] {
+        refreshFromDisk(id)
         lock.lock(); defer { lock.unlock() }
         return (markerStore[id] ?? []).sorted { $0.frame < $1.frame }
     }
@@ -154,12 +170,13 @@ final class SessionStore {
     /// Adds a marker. With no frame, it goes at the live point of a recording in progress.
     @discardableResult
     func addMarker(sessionID: String?, id: String? = nil, label: String, color: String?, frame: Int?,
-                   offsetSeconds: Double = 0, author: String) -> Marker? {
+                   offsetSeconds: Double = 0, author: String, authorID: String? = nil) -> Marker? {
         guard let sessionID = sessionID ?? defaultSessionID(), let info = session(sessionID) else { return nil }
+        refreshFromDisk(sessionID)
         let base = frame ?? (info.isRecording ? info.recordedFrames : info.publishedFrames)
         let target = max(0, base + Int((offsetSeconds * info.fps).rounded()))
         let marker = Marker(id: id ?? UUID().uuidString, frame: target, label: label,
-                            color: MarkerColor.normalized(color), author: author)
+                            color: MarkerColor.normalized(color), author: author, authorID: authorID)
         lock.lock()
         var list = markerStore[sessionID] ?? []
         list.removeAll { $0.id == marker.id }
@@ -172,6 +189,7 @@ final class SessionStore {
 
     @discardableResult
     func updateMarker(sessionID: String, id: String, label: String?, color: String?, frame: Int?) -> Marker? {
+        refreshFromDisk(sessionID)
         lock.lock()
         guard var list = markerStore[sessionID], let index = list.firstIndex(where: { $0.id == id }) else {
             lock.unlock()
@@ -190,6 +208,7 @@ final class SessionStore {
 
     @discardableResult
     func deleteMarker(sessionID: String, id: String) -> Bool {
+        refreshFromDisk(sessionID)
         lock.lock()
         let before = markerStore[sessionID]?.count ?? 0
         markerStore[sessionID]?.removeAll { $0.id == id }
@@ -200,17 +219,120 @@ final class SessionStore {
     }
 
     private func persistMarkers(_ id: String) {
-        let list = markers(id)
+        lock.lock()
+        let list = (markerStore[id] ?? []).sorted { $0.frame < $1.frame }
+        lock.unlock()
+        let url = folder(for: id).appendingPathComponent("markers.json")
         if let data = try? Timeshift.jsonEncoder.encode(list) {
-            try? data.write(to: folder(for: id).appendingPathComponent("markers.json"), options: .atomic)
+            try? data.write(to: url, options: .atomic)
         }
+        let date = Self.modificationDate(url)
+        lock.withLock { annotationDates[id] = (date, annotationDates[id]?.captions) }
+    }
+
+    /// Picks up markers/captions changed on disk by someone else (a Player in folder mode).
+    private func refreshFromDisk(_ id: String) {
+        let folder = folder(for: id)
+        let markersURL = folder.appendingPathComponent("markers.json")
+        let captionsURL = folder.appendingPathComponent("captions.json")
+        let markerDate = Self.modificationDate(markersURL)
+        let captionDate = Self.modificationDate(captionsURL)
+        let known = lock.withLock { annotationDates[id] }
+        if let known, known.markers == markerDate, known.captions == captionDate { return }
+
+        var newMarkers: [Marker]?
+        var newCaptions: [Caption]?
+        if markerDate != known?.markers, let data = try? Data(contentsOf: markersURL) {
+            newMarkers = try? Timeshift.jsonDecoder.decode([Marker].self, from: data)
+        }
+        if captionDate != known?.captions, let data = try? Data(contentsOf: captionsURL) {
+            newCaptions = try? Timeshift.jsonDecoder.decode([Caption].self, from: data)
+        }
+        lock.withLock {
+            if let newMarkers { markerStore[id] = newMarkers }
+            if let newCaptions {
+                captionStore[id] = newCaptions
+                captionRevision[id] = (captionRevision[id] ?? 0) + 1
+            }
+            annotationDates[id] = (markerDate, captionDate)
+        }
+    }
+
+    private static func modificationDate(_ url: URL) -> Date? {
+        var url = url
+        url.removeAllCachedResourceValues()
+        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+
+    // MARK: Captions
+
+    func captionList(_ id: String, known: Int) -> CaptionList {
+        refreshFromDisk(id)
+        lock.lock(); defer { lock.unlock() }
+        let revision = captionRevision[id] ?? 0
+        if known == revision { return CaptionList(revision: revision, captions: nil) }
+        return CaptionList(revision: revision, captions: (captionStore[id] ?? []).sorted { $0.startFrame < $1.startFrame })
+    }
+
+    /// Replaces all captions (SRT import) or adds/updates the given ones.
+    func storeCaptions(_ id: String, _ captions: [Caption], replace: Bool) {
+        refreshFromDisk(id)
+        lock.lock()
+        if replace {
+            captionStore[id] = captions
+        } else {
+            var list = captionStore[id] ?? []
+            for caption in captions {
+                if let index = list.firstIndex(where: { $0.id == caption.id }) { list[index] = caption } else { list.append(caption) }
+            }
+            captionStore[id] = list
+        }
+        captionRevision[id] = (captionRevision[id] ?? 0) + 1
+        lock.unlock()
+        persistCaptions(id)
+    }
+
+    func deleteCaption(_ id: String, captionID: String) {
+        refreshFromDisk(id)
+        lock.lock()
+        captionStore[id]?.removeAll { $0.id == captionID }
+        captionRevision[id] = (captionRevision[id] ?? 0) + 1
+        lock.unlock()
+        persistCaptions(id)
+    }
+
+    private func persistCaptions(_ id: String) {
+        lock.lock()
+        let list = (captionStore[id] ?? []).sorted { $0.startFrame < $1.startFrame }
+        lock.unlock()
+        let url = folder(for: id).appendingPathComponent("captions.json")
+        if let data = try? Timeshift.jsonEncoder.encode(list) {
+            try? data.write(to: url, options: .atomic)
+        }
+        let date = Self.modificationDate(url)
+        lock.withLock { annotationDates[id] = (annotationDates[id]?.markers, date) }
     }
 
     // MARK: Presets (shared by every app)
 
     func allPresets() -> [MarkerPreset] {
+        reloadPresetsIfChanged()
         lock.lock(); defer { lock.unlock() }
         return presets
+    }
+
+    private var presetDate: Date?
+
+    private func reloadPresetsIfChanged() {
+        let date = Self.modificationDate(presetsURL)
+        guard date != lock.withLock({ presetDate }) else { return }
+        if let data = try? Data(contentsOf: presetsURL),
+           let decoded = try? Timeshift.jsonDecoder.decode([MarkerPreset].self, from: data) {
+            lock.withLock {
+                presets = decoded
+                presetDate = date
+            }
+        }
     }
 
     func preset(matching key: String) -> MarkerPreset? {
@@ -222,6 +344,7 @@ final class SessionStore {
 
     @discardableResult
     func addPreset(id: String? = nil, label: String, color: String?) -> MarkerPreset {
+        reloadPresetsIfChanged()
         let preset = MarkerPreset(id: id ?? UUID().uuidString, label: label, color: MarkerColor.normalized(color))
         lock.lock()
         presets.removeAll { $0.id == preset.id }
@@ -232,6 +355,7 @@ final class SessionStore {
     }
 
     func deletePreset(id: String) {
+        reloadPresetsIfChanged()
         lock.lock()
         presets.removeAll { $0.id == id }
         lock.unlock()
@@ -251,9 +375,12 @@ final class SessionStore {
     }
 
     private func persistPresets() {
-        if let data = try? Timeshift.jsonEncoder.encode(allPresets()) {
+        let list = lock.withLock { presets }
+        if let data = try? Timeshift.jsonEncoder.encode(list) {
             try? data.write(to: presetsURL, options: .atomic)
         }
+        let date = Self.modificationDate(presetsURL)
+        lock.withLock { presetDate = date }
     }
 
     // MARK: HTTP routes
@@ -265,7 +392,10 @@ final class SessionStore {
     /// GET  /api/sessions/<id>/markers
     /// GET or POST /api/markers/add?preset=<name|number|id> | label=<text>[&color=][&frame=][&offset=-5][&session=][&author=][&id=]
     /// GET or POST /api/markers/update?session=&id=[&label=][&color=][&frame=]
-    /// GET or POST /api/markers/delete?session=&id=
+    /// GET  /api/sessions/<id>/captions?known=<revision>
+    /// POST /api/captions/replace?session=   (JSON body: [Caption])
+    /// POST /api/captions/upsert?session=    (JSON body: [Caption])
+    /// GET or POST /api/captions/delete?session=&id=
     /// GET  /api/presets
     /// GET or POST /api/presets/add?label=[&color=][&id=]
     /// GET or POST /api/presets/delete?id=
@@ -290,11 +420,18 @@ final class SessionStore {
                 guard let marker = addMarker(sessionID: q["session"], id: q["id"], label: label, color: color,
                                              frame: q["frame"].flatMap { Int($0) },
                                              offsetSeconds: q["offset"].flatMap { Double($0) } ?? 0,
-                                             author: q["author"] ?? "Companion") else {
+                                             author: q["author"] ?? "Companion",
+                                             authorID: q["authorID"]) else {
                     return .error(404, "No recording")
                 }
                 return .encode(marker)
             case "update":
+                // Only the Mac that added a marker can rename it.
+                if let sessionID = q["session"], let id = q["id"],
+                   let existing = markers(sessionID).first(where: { $0.id == id }),
+                   existing.authorID == nil || existing.authorID != q["authorID"] {
+                    return .error(403, "Only the computer that added this marker can rename it")
+                }
                 guard let sessionID = q["session"], let id = q["id"],
                       let marker = updateMarker(sessionID: sessionID, id: id, label: q["label"], color: q["color"],
                                                 frame: q["frame"].flatMap { Int($0) }) else {
@@ -302,8 +439,26 @@ final class SessionStore {
                 }
                 return .encode(marker)
             case "delete":
-                guard let sessionID = q["session"], let id = q["id"] else { return .error(400, "Bad request") }
-                deleteMarker(sessionID: sessionID, id: id)
+                // Markers can only be deleted on the Recorder itself.
+                return .error(403, "Markers can only be deleted on the Recorder")
+            default:
+                return .error(404, "Not Found")
+            }
+
+        case "captions":
+            guard parts.count == 3, let sessionID = q["session"], session(sessionID) != nil else {
+                return .error(404, "No such recording")
+            }
+            switch parts[2] {
+            case "replace", "upsert":
+                guard let captions = try? Timeshift.jsonDecoder.decode([Caption].self, from: request.body) else {
+                    return .error(400, "Expected a JSON list of captions")
+                }
+                storeCaptions(sessionID, captions, replace: parts[2] == "replace")
+                return .encode(captionList(sessionID, known: -1))
+            case "delete":
+                guard let id = q["id"] else { return .error(400, "Bad request") }
+                deleteCaption(sessionID, captionID: id)
                 return .json(Data("{}".utf8))
             default:
                 return .error(404, "Not Found")
@@ -329,6 +484,7 @@ final class SessionStore {
             guard let info = session(id) else { return .error(404, "Not Found") }
             if parts.count == 3 { return .encode(info) }
             if parts[3] == "markers" { return .encode(markers(id)) }
+            if parts[3] == "captions" { return .encode(captionList(id, known: Int(q["known"] ?? "-1") ?? -1)) }
             guard parts[3] == "segments" else { return .error(404, "Not Found") }
             if parts.count == 4 {
                 let from = Int(q["from"] ?? "0") ?? 0

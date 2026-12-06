@@ -53,7 +53,23 @@ struct RecorderView: View {
                         if engine.isRecording { recBadge.padding(8) }
                     }
 
-                AudioMeters(levels: engine.audioLevels)
+                MonitorBar(levels: engine.audioLevels, muted: engine.monitorMuted,
+                           enabled: $engine.monitorEnabled, mono: $engine.monitorMono, volume: $engine.monitorVolume,
+                           note: "This only affects what you hear. Every channel is still recorded.",
+                           onToggle: { engine.toggleMonitorChannel($0) },
+                           onSolo: { engine.soloMonitorChannel($0) },
+                           onAll: { engine.setAllMonitorChannels(on: $0) })
+
+                HStack(spacing: 8) {
+                    Text("Recording name").foregroundStyle(.secondary)
+                    TextField("e.g. Sunday 9am", text: $engine.recordingName)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 320)
+                        .disabled(engine.isRecording || engine.isStopping)
+                    if let id = engine.recordingID {
+                        Text("Folder: \(id)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
 
                 HStack(spacing: 16) {
                     Button(action: { engine.isRecording ? engine.stopRecording() : engine.startRecording() }) {
@@ -84,6 +100,7 @@ struct RecorderView: View {
                             nominalFPS: engine.markerSession?.nominalFPS ?? 30,
                             session: engine.markerSession,
                             canAdd: engine.isRecording,
+                            canRename: { engine.canRename($0) },
                             addHint: engine.isRecording ? "Keys 1–9 or M add at the live point" : "Start recording to add markers",
                             onAddPreset: { engine.addMarker(preset: $0) },
                             onAddCustom: { engine.addMarker(label: $0, color: $1) },
@@ -168,6 +185,9 @@ struct RecorderView: View {
                     Button("Show in Finder") { engine.revealRecordings() }
                 }
                 Text(engine.freeSpaceText).font(.caption).foregroundStyle(.secondary)
+                if !engine.currentSizeText.isEmpty {
+                    Text(engine.currentSizeText).font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Section("Network") {

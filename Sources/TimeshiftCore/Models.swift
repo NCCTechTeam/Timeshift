@@ -34,6 +34,8 @@ public enum Timeshift {
 /// One recording made by the Recorder.
 public struct SessionInfo: Codable, Identifiable, Hashable {
     public var id: String
+    /// Optional name typed before recording (e.g. "Sunday 9am").
+    public var name: String?
     public var startedAt: Date
     public var endedAt: Date?
     public var formatName: String
@@ -53,11 +55,12 @@ public struct SessionInfo: Codable, Identifiable, Hashable {
     public var segmentCount: Int
     public var startTimecode: String?
 
-    public init(id: String, startedAt: Date, endedAt: Date? = nil, formatName: String, displayMode: UInt32,
+    public init(id: String, name: String? = nil, startedAt: Date, endedAt: Date? = nil, formatName: String, displayMode: UInt32,
                 width: Int, height: Int, frameDuration: Int64, timeScale: Int64, audioChannels: Int,
                 framesPerSegment: Int, videoBitrate: Int, isRecording: Bool, recordedFrames: Int = 0,
                 publishedFrames: Int = 0, segmentCount: Int = 0, startTimecode: String? = nil) {
         self.id = id
+        self.name = name
         self.startedAt = startedAt
         self.endedAt = endedAt
         self.formatName = formatName
@@ -89,7 +92,9 @@ public struct SessionInfo: Codable, Identifiable, Hashable {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
-        return formatter.string(from: startedAt) + (isRecording ? " (recording)" : "")
+        let date = formatter.string(from: startedAt)
+        let title = (name?.isEmpty == false) ? "\(name!) — \(date)" : date
+        return title + (isRecording ? " (recording)" : "")
     }
 }
 
@@ -112,6 +117,16 @@ public struct SegmentInfo: Codable, Hashable {
     }
 
     public var endFrame: Int { startFrame + frameCount }
+}
+
+public enum RecordingName {
+    /// Makes a typed name safe to use in a folder name.
+    public static func sanitized(_ name: String) -> String {
+        let blocked = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let cleaned = name.components(separatedBy: blocked).joined(separator: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(60))
+    }
 }
 
 public enum TimeFormat {

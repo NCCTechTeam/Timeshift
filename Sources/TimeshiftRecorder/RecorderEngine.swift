@@ -54,6 +54,40 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     @Published var averageBitrateText = ""
     @Published private(set) var recordingRoot: URL
 
+    @Published var currentSizeText = ""
+    /// Name for the next recording; becomes part of its folder name.
+    @Published var recordingName = UserDefaults.standard.string(forKey: "recordingName") ?? "" {
+        didSet { UserDefaults.standard.set(recordingName, forKey: "recordingName") }
+    }
+
+    // Audio monitoring of the incoming SDI (local only; doesn't affect the recording)
+    let audioMonitor = AudioMonitor()
+    @Published var monitorMuted: [Bool] = (UserDefaults.standard.array(forKey: "monitorMuted") as? [Bool])
+        ?? Array(repeating: false, count: Timeshift.deckLinkAudioChannels) {
+        didSet {
+            UserDefaults.standard.set(monitorMuted, forKey: "monitorMuted")
+            audioMonitor.setMuted(monitorMuted)
+        }
+    }
+    @Published var monitorEnabled = UserDefaults.standard.bool(forKey: "monitorEnabled") {
+        didSet {
+            UserDefaults.standard.set(monitorEnabled, forKey: "monitorEnabled")
+            audioMonitor.setEnabled(monitorEnabled)
+        }
+    }
+    @Published var monitorMono = UserDefaults.standard.bool(forKey: "monitorMono") {
+        didSet {
+            UserDefaults.standard.set(monitorMono, forKey: "monitorMono")
+            audioMonitor.setMono(monitorMono)
+        }
+    }
+    @Published var monitorVolume: Double = UserDefaults.standard.object(forKey: "monitorVolume") as? Double ?? 0.8 {
+        didSet {
+            UserDefaults.standard.set(monitorVolume, forKey: "monitorVolume")
+            audioMonitor.volume = Float(monitorVolume)
+        }
+    }
+
     let preview = PreviewSink()
     private(set) var store: SessionStore
 
@@ -77,6 +111,9 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     private var recordingFPS = 30.0
     private var recordingEncoderMode = ""
     private var keyMonitor: KeyMonitor?
+    private var freeBytes: Int64?
+    private var lastFreeSpaceCheck = Date.distantPast
+    private var checkingFreeSpace = false
     private let authorName = Host.current().localizedName ?? "Recorder"
 
     override init() {
@@ -87,6 +124,10 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         recordingRoot = root
         store = SessionStore(root: root)
         super.init()
+        audioMonitor.setMuted(monitorMuted)
+        audioMonitor.setEnabled(monitorEnabled)
+        audioMonitor.setMono(monitorMono)
+        audioMonitor.volume = Float(monitorVolume)
         sessions = store.allSessions()
         selectedDeviceID = UserDefaults.standard.string(forKey: "inputDevice") ?? ""
         refreshDevices()
@@ -188,6 +229,10 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
             }
         }
 
+        if let audio, sampleFrames > 0, audioChannels == Timeshift.deckLinkAudioChannels {
+            audioMonitor.push(Array(UnsafeBufferPointer(start: audio, count: sampleFrames * audioChannels)))
+        }
+
         meterLock.lock()
         for c in 0..<stored where peaks[c] > peakLevels[c] { peakLevels[c] = peaks[c] }
         signalPresent = hasSignal
@@ -228,7 +273,9 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
         let now = Date()
-        let id = formatter.string(from: now)
+        let name = RecordingName.sanitized(recordingName)
+        var id = formatter.string(from: now) + (name.isEmpty ? "" : " - \(name)")
+        if FileManager.default.fileExists(atPath: store.folder(for: id).path) { id += " (2)" }
         let fps = Double(format.timeScale) / Double(format.frameDuration)
         let framesPerSegment = max(1, Int(fps.rounded())) * Timeshift.segmentSeconds
         let bitrate = preset.ceilingBitrate
@@ -237,7 +284,7 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         let startTimecode = lastTimecode
         meterLock.unlock()
 
-        let info = SessionInfo(id: id, startedAt: now, formatName: format.name, displayMode: format.displayMode,
+        let info = SessionInfo(id: id, name: name.isEmpty ? nil : name, startedAt: now, formatName: format.name, displayMode: format.displayMode,
                                width: format.width, height: format.height,
                                frameDuration: format.frameDuration, timeScale: format.timeScale,
                                audioChannels: Timeshift.storedAudioChannels, framesPerSegment: framesPerSegment,
@@ -302,20 +349,49 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         isStopping = true
         let id = finished.sessionID
         let frames = finished.nextFrameIndex
+        var closed = false   // main thread only
+
+        // Normal path: flush the encoder and write the last segment.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             finished.encoder.finish()
             finished.segmenter.finish {
-                guard let self else { return }
-                self.store.update(id) {
-                    $0.isRecording = false
-                    $0.endedAt = Date()
-                    $0.recordedFrames = frames
-                }
-                self.isStopping = false
-                self.recordingID = nil
-                self.activity.end()
-                self.sessions = self.store.allSessions()
+                guard let self, !closed else { return }
+                closed = true
+                self.closeSession(id, recordedFrames: frames, message: nil)
             }
+        }
+
+        // Safety net: if finishing hangs, keep every segment already written and drop the unfinished one.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, !closed else { return }
+            closed = true
+            self.discardUnfinishedSegments(id)
+            let kept = self.store.session(id)?.publishedFrames ?? 0
+            self.closeSession(id, recordedFrames: kept,
+                              message: "Stopping took too long, so the last unfinished segment was discarded. Everything before it was kept.")
+        }
+    }
+
+    private func closeSession(_ id: String, recordedFrames: Int, message: String?) {
+        store.update(id) {
+            $0.isRecording = false
+            $0.endedAt = Date()
+            $0.recordedFrames = recordedFrames
+        }
+        isStopping = false
+        recordingID = nil
+        activity.end()
+        sessions = store.allSessions()
+        if let message { statusMessage = message }
+    }
+
+    /// Deletes half-written segment files (they're never shared or played).
+    private func discardUnfinishedSegments(_ id: String) {
+        let folder = store.folder(for: id)
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
+        for file in files where file.lastPathComponent.hasSuffix(".writing.mov") {
+            try? fm.removeItem(at: file)
         }
     }
 
@@ -327,14 +403,20 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         let target = active.map { ($0.sessionID, $0.nextFrameIndex) }
         recordingLock.unlock()
         guard let target else { return }
-        store.addMarker(sessionID: target.0, label: label, color: color, frame: target.1, author: authorName)
+        store.addMarker(sessionID: target.0, label: label, color: color, frame: target.1, author: authorName,
+                        authorID: MachineIdentity.id)
         refreshMarkers()
     }
 
     func addMarker(preset: MarkerPreset) { addMarker(label: preset.label, color: preset.color) }
 
+    /// The Recorder can rename its own markers and those added from Companion.
+    func canRename(_ marker: Marker) -> Bool {
+        marker.authorID == nil || marker.authorID == MachineIdentity.id
+    }
+
     func renameMarker(_ marker: Marker, to label: String) {
-        guard let id = markerSession?.id else { return }
+        guard let id = markerSession?.id, canRename(marker) else { return }
         store.updateMarker(sessionID: id, id: marker.id, label: label, color: nil, frame: nil)
         refreshMarkers()
     }
@@ -364,6 +446,38 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         if session?.id != markerSession?.id || session?.isRecording != markerSession?.isRecording { markerSession = session }
         if newMarkers != markers { markers = newMarkers }
         if newPresets != presets { presets = newPresets }
+    }
+
+    /// The free-space query is slow, so run it every few seconds, off the main thread.
+    private func refreshFreeSpaceIfNeeded() {
+        guard !checkingFreeSpace, Date().timeIntervalSince(lastFreeSpaceCheck) > 5 else { return }
+        checkingFreeSpace = true
+        lastFreeSpaceCheck = Date()
+        let url = recordingRoot
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            let free = values?.volumeAvailableCapacityForImportantUsage
+            DispatchQueue.main.async {
+                self?.freeBytes = free
+                self?.checkingFreeSpace = false
+            }
+        }
+    }
+
+    // MARK: Audio monitor
+
+    func toggleMonitorChannel(_ channel: Int) {
+        guard channel >= 0, channel < monitorMuted.count else { return }
+        monitorMuted[channel].toggle()
+    }
+
+    func soloMonitorChannel(_ channel: Int) {
+        guard channel >= 0, channel < monitorMuted.count else { return }
+        monitorMuted = MonitorMutes.solo(monitorMuted, channel: channel)
+    }
+
+    func setAllMonitorChannels(on: Bool) {
+        monitorMuted = Array(repeating: !on, count: monitorMuted.count)
     }
 
     // MARK: Recording folder
@@ -435,8 +549,8 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
             if let id { store.update(id) { $0.recordedFrames = frames } }
         }
 
-        if let values = try? recordingRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-           let free = values.volumeAvailableCapacityForImportantUsage {
+        refreshFreeSpaceIfNeeded()
+        if let free = freeBytes {
             // Use the measured rate while recording; otherwise assume the worst case (the ceiling).
             let (bytes, frames, fps) = statsLock.withLock { (bytesWritten, framesWritten, recordingFPS) }
             var bytesPerSecond = Double(preset.ceilingBitrate + 48_000 * 24 * Timeshift.storedAudioChannels) / 8
@@ -445,6 +559,9 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
                 bytesPerSecond = Double(bytes) / (Double(frames) / fps)
                 qualifier = "about"
                 averageBitrateText = String(format: "Average %.0f Mbps (video + audio)", bytesPerSecond * 8 / 1_000_000)
+            }
+            if isRecording || isStopping || bytes > 0 {
+                currentSizeText = (isRecording || isStopping ? "This recording: " : "Last recording: ") + TimeFormat.bytes(bytes)
             }
             let hours = Double(free) / (bytesPerSecond * 3600)
             freeSpaceText = "\(TimeFormat.bytes(free)) free  ·  \(qualifier) \(String(format: "%.1f", hours)) hours of recording"

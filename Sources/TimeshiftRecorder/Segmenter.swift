@@ -162,11 +162,16 @@ final class Segmenter {
 
         videoInput.markAsFinished()
         audioInput.markAsFinished()
-        pendingFinishes.enter()
-        writer.finishWriting { [weak self] in
-            defer { self?.pendingFinishes.leave() }
+        // Capture everything strongly: the Segmenter may be released (when recording stops)
+        // before the last segment finishes writing, and the result must still be delivered.
+        let group = pendingFinishes
+        let onFinished = onSegmentFinished
+        let onError = onError
+        group.enter()
+        writer.finishWriting {
+            defer { group.leave() }
             guard writer.status == .completed else {
-                self?.onError?("Segment \(index) failed: \(writer.error?.localizedDescription ?? "unknown error")")
+                onError?("Segment \(index) failed: \(writer.error?.localizedDescription ?? "unknown error")")
                 return
             }
             let fm = FileManager.default
@@ -174,13 +179,13 @@ final class Segmenter {
             do {
                 try fm.moveItem(at: partURL, to: finalURL)
             } catch {
-                self?.onError?("Couldn't finalize segment \(index): \(error.localizedDescription)")
+                onError?("Couldn't finalize segment \(index): \(error.localizedDescription)")
                 return
             }
             var finished = info
             let size = (try? fm.attributesOfItem(atPath: finalURL.path)[.size] as? NSNumber)?.int64Value
             finished.byteCount = size ?? 0
-            self?.onSegmentFinished?(finished)
+            onFinished?(finished)
         }
     }
 

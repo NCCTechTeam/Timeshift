@@ -78,6 +78,7 @@ static IDeckLink *CopyDeckLinkWithIdentifier(NSString *identifier) {
 @property (nonatomic, readwrite) BOOL supportsCapture;
 @property (nonatomic, readwrite) BOOL supportsPlayback;
 @property (nonatomic, readwrite) NSInteger maxAudioChannels;
+@property (nonatomic, readwrite) BOOL supportsExternalKeying;
 @end
 
 @implementation DLDeviceInfo
@@ -153,6 +154,10 @@ static DLVideoFormat *FormatFromDisplayMode(IDeckLinkDisplayMode *mode) {
             int64_t channels = 0;
             if (attributes->GetInt(BMDDeckLinkMaximumAudioChannels, &channels) == S_OK) {
                 info.maxAudioChannels = (NSInteger)channels;
+            }
+            bool externalKeying = false;
+            if (attributes->GetFlag(BMDDeckLinkSupportsExternalKeying, &externalKeying) == S_OK) {
+                info.supportsExternalKeying = externalKeying;
             }
             int64_t duplex = 0;
             if (attributes->GetInt(BMDDeckLinkDuplex, &duplex) == S_OK && duplex == bmdDuplexInactive) {
@@ -436,9 +441,14 @@ private:
     BMDTimeValue _nextFrameIndex;
     BMDTimeValue _nextAudioSample;
     BOOL _enabled;
+    BOOL _audioEnabled;
+    IDeckLinkKeyer *_keyer;
     std::atomic<bool> _running;
     int64_t _frameDuration;
     int64_t _timeScale;
+    uint32_t _activeDisplayMode;
+    NSInteger _frameWidth;
+    NSInteger _frameHeight;
 }
 
 - (instancetype)initWithDeviceIdentifier:(NSString *)identifier {
@@ -473,6 +483,9 @@ private:
 }
 
 - (int64_t)frameDuration { return _frameDuration; }
+- (uint32_t)activeDisplayMode { return _activeDisplayMode; }
+- (NSInteger)frameWidth { return _frameWidth; }
+- (NSInteger)frameHeight { return _frameHeight; }
 - (int64_t)timeScale { return _timeScale; }
 - (BOOL)isRunning { return _running.load(); }
 
@@ -492,9 +505,12 @@ private:
     BMDTimeValue duration = 0;
     BMDTimeScale scale = 0;
     mode->GetFrameRate(&duration, &scale);
+    _frameWidth = mode->GetWidth();
+    _frameHeight = mode->GetHeight();
     mode->Release();
     _frameDuration = duration;
     _timeScale = scale;
+    _activeDisplayMode = displayMode;
 
     bool supported = false;
     if (_output->DoesSupportVideoMode(bmdVideoConnectionUnspecified, (BMDDisplayMode)displayMode, bmdFormat10BitYUV,
@@ -520,6 +536,65 @@ private:
     _output->BeginAudioPreroll();
     _nextFrameIndex = 0;
     _nextAudioSample = 0;
+    _audioEnabled = YES;
+    _enabled = YES;
+    return YES;
+}
+
+- (BOOL)enableExternalKeyWithDisplayModes:(NSArray<NSNumber *> *)displayModes error:(NSError **)error {
+    std::lock_guard<std::mutex> lock(_mutex);
+    BMDDisplayMode chosen = bmdModeUnknown;
+    for (NSNumber *candidate in displayModes) {
+        bool supported = false;
+        if (_output->DoesSupportVideoMode(bmdVideoConnectionUnspecified, (BMDDisplayMode)candidate.unsignedIntValue,
+                                          bmdFormat8BitBGRA, bmdNoVideoOutputConversion,
+                                          bmdSupportedVideoModeKeying, nullptr, &supported) == S_OK && supported) {
+            chosen = (BMDDisplayMode)candidate.unsignedIntValue;
+            break;
+        }
+    }
+    if (chosen == bmdModeUnknown) {
+        if (error) *error = DLError(@"This device can't output key + fill in the recording's frame rate.", E_FAIL);
+        return NO;
+    }
+    IDeckLinkDisplayMode *mode = nullptr;
+    if (_output->GetDisplayMode(chosen, &mode) != S_OK || !mode) {
+        if (error) *error = DLError(@"Couldn't read the key output's video mode.", E_FAIL);
+        return NO;
+    }
+    BMDTimeValue duration = 0;
+    BMDTimeScale scale = 0;
+    mode->GetFrameRate(&duration, &scale);
+    _frameWidth = mode->GetWidth();
+    _frameHeight = mode->GetHeight();
+    mode->Release();
+    _frameDuration = duration;
+    _timeScale = scale;
+    _activeDisplayMode = (uint32_t)chosen;
+
+    HRESULT hr = _output->EnableVideoOutput(chosen, bmdVideoOutputFlagDefault);
+    if (hr != S_OK) {
+        if (error) *error = DLError(@"Could not enable the key output. Is another app using this device?", hr);
+        return NO;
+    }
+    if (_deckLink->QueryInterface(IID_IDeckLinkKeyer, (void **)&_keyer) != S_OK || !_keyer) {
+        _output->DisableVideoOutput();
+        if (error) *error = DLError(@"This device doesn't support keying.", E_NOINTERFACE);
+        return NO;
+    }
+    hr = _keyer->Enable(true);   // external: fill and key on separate connectors
+    if (hr != S_OK) {
+        _keyer->Release();
+        _keyer = nullptr;
+        _output->DisableVideoOutput();
+        if (error) *error = DLError(@"Couldn't turn on external keying. In Blackmagic Desktop Video Setup, choose a profile that pairs a fill and key output.", hr);
+        return NO;
+    }
+    _keyer->SetLevel(255);
+    _output->SetScheduledFrameCompletionCallback(_callback);
+    _nextFrameIndex = 0;
+    _nextAudioSample = 0;
+    _audioEnabled = NO;
     _enabled = YES;
     return YES;
 }
@@ -537,7 +612,7 @@ private:
     if (hr != S_OK) return NO;
     _nextFrameIndex++;
 
-    if (audio && audioSampleFrames > 0) {
+    if (_audioEnabled && audio && audioSampleFrames > 0) {
         uint32_t written = 0;
         _output->ScheduleAudioSamples((void *)audio, (uint32_t)audioSampleFrames, _nextAudioSample,
                                       bmdAudioSampleRate48kHz, &written);
@@ -552,7 +627,7 @@ private:
         if (error) *error = DLError(@"Output is not enabled.", E_FAIL);
         return NO;
     }
-    _output->EndAudioPreroll();
+    if (_audioEnabled) _output->EndAudioPreroll();
     HRESULT hr = _output->StartScheduledPlayback(0, _timeScale, 1.0);
     if (hr != S_OK) {
         if (error) *error = DLError(@"Could not start playback on the output device.", hr);
@@ -577,8 +652,14 @@ private:
     BMDTimeValue actualStop = 0;
     _output->StopScheduledPlayback(0, &actualStop, _timeScale > 0 ? _timeScale : 1);
     _output->SetScheduledFrameCompletionCallback(nullptr);
-    _output->DisableAudioOutput();
+    if (_keyer) {
+        _keyer->Disable();
+        _keyer->Release();
+        _keyer = nullptr;
+    }
+    if (_audioEnabled) _output->DisableAudioOutput();
     _output->DisableVideoOutput();
+    _audioEnabled = NO;
     _enabled = NO;
 }
 

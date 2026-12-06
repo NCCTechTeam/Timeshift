@@ -51,16 +51,25 @@ public final class RecorderClient {
         try await get("api/sessions/\(sessionID)/markers")
     }
 
+    /// Captions, or nil captions if the Recorder's revision still equals `known`.
+    public func captions(sessionID: String, known: Int) async throws -> CaptionList {
+        try await get("api/sessions/\(sessionID)/captions", query: [URLQueryItem(name: "known", value: String(known))])
+    }
+
     public func presets() async throws -> [MarkerPreset] {
         try await get("api/presets")
     }
 
     /// Sends a change (e.g. "api/markers/add") with its parameters in the query string.
-    public func post(_ path: String, _ parameters: [String: String]) async throws {
+    public func post(_ path: String, _ parameters: [String: String], body: Data? = nil) async throws {
         var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         components.queryItems = parameters.map { URLQueryItem(name: $0.key, value: $0.value) }
         var request = URLRequest(url: components.url!)
         request.httpMethod = "POST"
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         let (_, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw URLError(.badServerResponse)
