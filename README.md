@@ -141,6 +141,8 @@ Markers and presets are stored on the Recorder and appear on every Player within
 - **Offline:** If a Player can't reach the Recorder, its marker changes are kept and sent when the connection returns.
 - **Export:** Exporting a recording also writes `name.markers.csv` (a list for people) and `name.markers.edl`. To use the EDL in DaVinci Resolve, choose Timeline › Import › Timeline Markers from EDL.
 
+The Recorder adds a dark gray **Recording started** marker at the first frame of every recording and a **Recording ended** marker at the last.
+
 ### Bitfocus Companion
 
 Add a **Generic HTTP** connection pointing at the Recorder Mac, then give a button a GET or POST action with one of these URLs. Replace `RECORDER-IP` with the Recorder's address.
@@ -153,10 +155,39 @@ http://RECORDER-IP:8765/api/markers/add?preset=Song&offset=-5
 ```
 
 - `preset` accepts a preset's name or its number in the list.
-- `color` can be red, orange, yellow, green, blue or purple.
+- `color` can be red, orange, yellow, green, blue, purple or gray.
 - `offset` moves the marker that many seconds earlier (negative) or later, to make up for a late button press.
 - `author` sets the name shown on the marker. The default is "Companion".
 - With no `frame`, the marker goes at the live point of the recording in progress.
+
+#### Recorder status (for button feedback)
+
+`GET http://RECORDER-IP:8765/api/status` returns whether it's recording, the elapsed time, the recording name, the input format, free space and how many Players are connected. Starting and stopping recording can't be done from Companion, on purpose.
+
+### Controlling the Player from Companion
+
+The Player listens on port **8764** (turn this off in the Player's **Settings…**). Each action needs the header `X-Timeshift-Client` with any value, such as `Companion`; in Companion's Generic HTTP action, add it under headers. Replace `PLAYER-IP` with the Player Mac's address, or use `127.0.0.1` if Companion runs on the same Mac.
+
+```
+http://PLAYER-IP:8764/api/transport/play
+http://PLAYER-IP:8764/api/transport/pause
+http://PLAYER-IP:8764/api/transport/toggle
+http://PLAYER-IP:8764/api/transport/next-marker
+http://PLAYER-IP:8764/api/transport/previous-marker
+http://PLAYER-IP:8764/api/transport/marker?name=Sermon%20start
+http://PLAYER-IP:8764/api/transport/goto?time=1:23:45
+http://PLAYER-IP:8764/api/transport/jump?seconds=-10
+http://PLAYER-IP:8764/api/transport/behind-live?minutes=5
+http://PLAYER-IP:8764/api/transport/start
+http://PLAYER-IP:8764/api/captions/burn-in/toggle      (also /on and /off)
+http://PLAYER-IP:8764/api/captions/key/toggle          (also /on and /off)
+```
+
+- `marker?name=` goes to the next marker with that name after the playhead, or the latest one before it if there's none ahead.
+- `goto?time=` takes the same times as the Go to field: `1:23:45`, `1:23.12` (with frames) or `10:15 AM`.
+- `behind-live` with no `minutes` uses the Player's own setting.
+
+`GET http://PLAYER-IP:8764/api/status` (no header needed) returns: whether it's playing, the timecode, how far behind live, the next and previous markers with a countdown such as `+0:01:23`, whether captions are on, and the caption showing. Every action also answers with this status. Use it with Companion's JSON feedback to light buttons or show the countdown.
 
 ### Triggering from the ATEM
 
