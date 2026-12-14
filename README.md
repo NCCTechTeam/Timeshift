@@ -10,7 +10,6 @@ Two Mac apps for time-shifted 4K SDI playback, made by North Coast Church. They 
 - An Apple Silicon Mac running macOS 13 or later.
 - Blackmagic Desktop Video installed on every Mac that captures or plays out.
 - A 4K-capable DeckLink or UltraStudio device, such as an UltraStudio 4K Mini or a DeckLink 8K Pro, on the Recorder and on any Player with SDI output. A Player can also run with only the on-screen preview.
-- Xcode, to build from source.
 
 ## Download
 
@@ -49,28 +48,6 @@ Open **Settings…** (⌘,) in either app to see the current version, turn the d
 
 To update by hand instead, quit the app and replace it in Applications with the new version, then run the two Terminal commands under **Download**. To keep a separate copy of your presets, or move them to another Recorder Mac, use **Export…** in **Edit Presets…** on the Recorder.
 
-## Build
-
-The Mac needs Xcode installed and opened once.
-
-From the folder you cloned or downloaded:
-
-```
-bash build.sh
-```
-
-The apps are written to `Build/`, as `.app` bundles and `.zip` copies. Use the zips to move the apps to other Macs.
-
-The first time each app is opened on a Mac, right-click it and choose **Open**. The apps are signed only for local use. Allow **Local Network** access when macOS asks.
-
-Both Macs need Blackmagic Desktop Video installed.
-
-### Publishing a new version
-
-1. Raise `CFBundleShortVersionString` in `Support/Recorder-Info.plist` and `Support/Player-Info.plist` (for example to `0.5`) and run `bash build.sh`.
-2. On GitHub, open **Releases → Draft a new release**. Create a tag that matches the version, such as `v0.5`.
-3. Attach `Build/Timeshift Recorder.zip` and `Build/Timeshift Player.zip`. The apps find their download by the words "Recorder" and "Player" in the file names. Add notes about what changed; they're shown in the update message.
-4. Publish the release (not a draft or pre-release). Apps will offer it at their next daily check.
 
 ## Use
 
@@ -143,9 +120,9 @@ Markers and presets are stored on the Recorder and appear on every Player within
 
 The Recorder adds a dark gray **Recording started** marker at the first frame of every recording and a **Recording ended** marker at the last.
 
-### Bitfocus Companion
+### Controlling the Recorder with Bitfocus Companion
 
-Add a **Generic HTTP** connection pointing at the Recorder Mac, then give a button a GET or POST action with one of these URLs. Replace `RECORDER-IP` with the Recorder's address.
+Add a **Generic HTTP** connection pointing at the Recorder Mac, then give a button a GET or POST action with one of these URLs. Replace `RECORDER-IP` with the Recorder's address. 
 
 ```
 http://RECORDER-IP:8765/api/markers/add?preset=Sermon%20start
@@ -166,7 +143,9 @@ http://RECORDER-IP:8765/api/markers/add?preset=Song&offset=-5
 
 ### Controlling the Player from Companion
 
-The Player listens on port **8764** (turn this off in the Player's **Settings…**). Each action needs the header `X-Timeshift-Client` with any value, such as `Companion`; in Companion's Generic HTTP action, add it under headers. Replace `PLAYER-IP` with the Player Mac's address, or use `127.0.0.1` if Companion runs on the same Mac.
+The Player listens on port **8764** (turn this off in the Player's **Settings…**). Each action needs the header `X-Timeshift-Client` with any value, such as `Companion "`{"X-Timeshift-Client": "Companion"}"; in Companion's Generic HTTP action, add it under headers. Replace `PLAYER-IP` with the Player Mac's address, or use `127.0.0.1` if Companion runs on the same Mac. Leave "Body" empty and "Content Type" - "application/json". 
+
+Use the URI field with the following commands:
 
 ```
 http://PLAYER-IP:8764/api/transport/play
@@ -200,7 +179,7 @@ Add Companion's Blackmagic ATEM connection, then create a Companion **Trigger** 
 ## Notes
 
 - Segments are copied to `~/Movies/Timeshift Player Cache` on the Player Mac. Delete old recordings there when you're done.
-- After a show, **Export…** in the Recorder joins a recording's segments into one .mov without re-encoding.
+- After a recording, **Export…** in the Recorder joins a recording's segments into one .mov without re-encoding.
 - If the input format changes during a recording, the recording stops so it can't produce a broken file. Press Record again to start a new recording.
 - Storage: quality-based encoding uses fewer bits on static shots, so the size depends on the content. The worst case on the High setting (70 Mbps ceiling plus 8 channels of 24-bit audio) is about 36 GB per hour, and typical stage content should come in well under that. While recording, the Recorder shows the actual average data rate and how many hours of free space are left.
 - Making files smaller: the **Recording** section has seven quality settings, from Compact (up to 20 Mbps) to Very high (up to 90 Mbps), with two fixed rates. These figures are for video. Audio adds about 9.2 Mbps for 8 channels at 24-bit, or as little as 1.5 Mbps for 2 channels at 16-bit; choose these under **Audio channels** and **Audio bit depth**. The Player plays any of these and sends the recorded channels out on the matching SDI channels, with the rest silent.
