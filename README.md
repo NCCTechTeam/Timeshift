@@ -14,7 +14,30 @@ Two Mac apps for time-shifted 4K SDI playback, made by North Coast Church. They 
 
 ## Download
 
-Ready-to-run apps are on the [Releases](../../releases) page. The first time you open each app, right-click it and choose **Open**.
+Ready-to-run apps are on the [Releases](../../releases) page.
+
+The apps aren't notarized by Apple yet, so macOS blocks them after download ("Apple could not verify…"). To fix that, move each app to Applications and run these in Terminal:
+
+```
+xattr -cr "/Applications/Timeshift Player.app"
+codesign --force --deep --sign - "/Applications/Timeshift Player.app"
+```
+
+Do the same with `Timeshift Recorder.app` if you use it. You only need to do this once per Mac.
+
+## Updating the apps
+
+Installing a new version only replaces the apps. Your recordings, markers, captions and marker presets are kept, because they're stored outside the apps:
+
+| What | Where it's kept |
+|---|---|
+| Recordings | `~/Movies/Timeshift Recordings` (or the folder you chose in the Recorder) |
+| Markers and captions | Inside each recording's folder (`markers.json`, `captions.json`) |
+| Marker presets, including ones you've added | `marker-presets.json` in the Recorder's recordings folder |
+| Downloaded copies on a Player | `~/Movies/Timeshift Player Cache` |
+| App settings (devices, quality, monitor mutes, caption look) | Each Mac's app preferences |
+
+To update, quit the app and replace it in Applications with the new version. If it was downloaded, run the two Terminal commands under **Download** again. To keep a separate copy of your presets, or move them to another Recorder Mac, use **Export…** in **Edit Presets…** on the Recorder.
 
 ## Build
 
@@ -57,6 +80,10 @@ Both Macs need Blackmagic Desktop Video installed.
 
 Single-key shortcuts don't fire while you're typing in a text field.
 
+## Starting from a cue
+
+When you open a recording from the Recorder, the Player asks where to start: from the beginning, from a marker, from a typed time, or (while recording) from the live point. It downloads only from that point on and starts playback there. The choice is remembered for that recording. Use **Change Start…** to move it; moving it earlier downloads the earlier part.
+
 ## Playing from a folder
 
 The Player doesn't need the Recorder running to play a recording. Click **Open Folder…** and choose the Recorder's `Timeshift Recordings` folder, or a single recording's folder, on this Mac, an external drive or a network share. The Player reads the segments in place without copying them. If the folder is on the same Mac as a recording in progress, the Player follows it as it grows.
@@ -70,6 +97,16 @@ Every recording a Player plays from the Recorder is also kept on that Player Mac
 - **Make sure the copy is complete.** On Saturday, keep the Player connected with the recording selected until **Downloaded** matches **Recorded**. If a copy is incomplete, the Player says so, and connecting to the Recorder again finishes it.
 - **Read-only.** Markers and captions on a downloaded copy can't be edited, because the copy is refreshed from the Recorder on the next connection.
 
+## Info
+
+The Player's **Info** tab shows:
+
+- Free space on the drive it downloads to.
+- The size of the current recording's downloaded copy, or of its folder in folder mode.
+- The total size of all downloaded recordings.
+- An estimate of how many more hours of video fit before the drive is full, based on the recording's actual data rate.
+- A list of downloaded recordings, each with its size and a **Delete** button. Deleting removes the downloaded copy from that Mac permanently, so the space is freed right away. The original stays on the Recorder, and you can download it again.
+
 ## Markers
 
 Anyone can add a marker:
@@ -78,10 +115,12 @@ Anyone can add a marker:
 - **On any Player:** markers go at the playhead.
 - **From Companion:** see below.
 
-Markers and presets are stored on the Recorder and appear on every Player within about a second. They show as colored ticks on the timeline and in the marker list, where you can jump to or rename them. **Only the Recorder can delete markers.** A marker can only be renamed on the computer that added it, and the Recorder can also rename markers added from Companion.
+Markers and presets are stored on the Recorder and appear on every Player within about a second. They show as colored ticks on the timeline and in the marker list, where you can jump to them or edit their name and cue time. In the Player, each marker also shows its distance from the playhead: **+** for markers still ahead (counting down) and **−** for ones already passed (counting up). The next and previous markers also count down and up under the main timecode, and clicking either one jumps to it. The edit window takes a typed time, or **Use playhead** in the Player (**Use live point** on the Recorder). **Only the Recorder can delete markers.** A marker can only be edited on the computer that added it, and the Recorder can also edit markers added from Companion.
 
 - **Adding markers:** Click a preset button, press **1–9** for the first nine presets, press **M** for a plain marker, or type a custom label.
 - **Presets:** Use **Edit Presets…** to add or remove presets. The changes are shared by every app.
+  - Presets are stored in the Recorder's recordings folder (`marker-presets.json`), not in the app, so updating the apps never removes them. Markers are stored with each recording, so updates don't affect them either.
+  - On the Recorder, **Export…** and **Import…** in Edit Presets save the presets to a file and load them back. Use this for a backup, or to copy your presets to another Recorder Mac.
 - **Offline:** If a Player can't reach the Recorder, its marker changes are kept and sent when the connection returns.
 - **Export:** Exporting a recording also writes `name.markers.csv` (a list for people) and `name.markers.edl`. To use the EDL in DaVinci Resolve, choose Timeline › Import › Timeline Markers from EDL.
 
