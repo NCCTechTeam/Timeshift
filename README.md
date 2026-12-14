@@ -2,7 +2,7 @@
 
 Two Mac apps for time-shifted 4K SDI playback, made by North Coast Church. They record an SDI feed and play it back on another Mac while it's still being recorded, anywhere from about a minute to hours behind live, with shared cue markers.
 
-- **Timeshift Recorder** captures SDI from an UltraStudio or DeckLink (auto-detects the format), encodes 10-bit HEVC with the Mac's hardware encoder (quality-based by default, with a data-rate ceiling), keeps SDI audio channels 1–8 as uncompressed 24-bit PCM, and writes 4-second segment files. It shares them on the network.
+- **Timeshift Recorder** captures SDI from an UltraStudio or DeckLink (auto-detects the format), encodes 10-bit HEVC with the Mac's hardware encoder (quality-based by default, with a data-rate ceiling), keeps SDI audio channels 1–8 (or just 1–2 or 1–4) as uncompressed 24- or 16-bit PCM, and writes 4-second segment files. It shares them on the network.
 - **Timeshift Player** finds the Recorder, copies segments to local disk as they're written, and plays them out SDI through a DeckLink, with a preview and transport controls on the Mac's screen.
 
 ## Requirements
@@ -23,7 +23,7 @@ xattr -cr "/Applications/Timeshift Player.app"
 codesign --force --deep --sign - "/Applications/Timeshift Player.app"
 ```
 
-Do the same with `Timeshift Recorder.app` if you use it. You only need to do this once per Mac.
+Do the same with `Timeshift Recorder.app` if you use it. You only need to do this once per Mac. From version 0.4 on, the apps update themselves (see **Updating the apps**), so you won't need these commands again.
 
 ## Updating the apps
 
@@ -35,9 +35,19 @@ Installing a new version only replaces the apps. Your recordings, markers, capti
 | Markers and captions | Inside each recording's folder (`markers.json`, `captions.json`) |
 | Marker presets, including ones you've added | `marker-presets.json` in the Recorder's recordings folder |
 | Downloaded copies on a Player | `~/Movies/Timeshift Player Cache` |
-| App settings (devices, quality, monitor mutes, caption look) | Each Mac's app preferences |
+| App settings (devices, quality, audio format, monitor mutes, caption look) | Each Mac's app preferences |
 
-To update, quit the app and replace it in Applications with the new version. If it was downloaded, run the two Terminal commands under **Download** again. To keep a separate copy of your presets, or move them to another Recorder Mac, use **Export…** in **Edit Presets…** on the Recorder.
+### Automatic updates (version 0.4 and later)
+
+Each app checks the [Releases](../../releases) page once a day. When there's a newer version, it asks whether to **Install and Restart** or **Skip for Now**. Installing downloads the new version, prepares it for this Mac (no Terminal commands needed), replaces the app and opens it again.
+
+Open **Settings…** (⌘,) in either app to see the current version, turn the daily check off, or press **Check for Updates**. **Check for Updates…** is also in the app menu.
+
+- The Recorder won't restart while recording, and the Player won't while playing. The update is offered again once you stop.
+- The app must be in a folder this Mac account can change, such as Applications on an administrator account.
+- If macOS asks again for Local Network access after an update, allow it.
+
+To update by hand instead, quit the app and replace it in Applications with the new version, then run the two Terminal commands under **Download**. To keep a separate copy of your presets, or move them to another Recorder Mac, use **Export…** in **Edit Presets…** on the Recorder.
 
 ## Build
 
@@ -54,6 +64,13 @@ The apps are written to `Build/`, as `.app` bundles and `.zip` copies. Use the z
 The first time each app is opened on a Mac, right-click it and choose **Open**. The apps are signed only for local use. Allow **Local Network** access when macOS asks.
 
 Both Macs need Blackmagic Desktop Video installed.
+
+### Publishing a new version
+
+1. Raise `CFBundleShortVersionString` in `Support/Recorder-Info.plist` and `Support/Player-Info.plist` (for example to `0.5`) and run `bash build.sh`.
+2. On GitHub, open **Releases → Draft a new release**. Create a tag that matches the version, such as `v0.5`.
+3. Attach `Build/Timeshift Recorder.zip` and `Build/Timeshift Player.zip`. The apps find their download by the words "Recorder" and "Player" in the file names. Add notes about what changed; they're shown in the update message.
+4. Publish the release (not a draft or pre-release). Apps will offer it at their next daily check.
 
 ## Use
 
@@ -155,6 +172,8 @@ Add Companion's Blackmagic ATEM connection, then create a Companion **Trigger** 
 - After a show, **Export…** in the Recorder joins a recording's segments into one .mov without re-encoding.
 - If the input format changes during a recording, the recording stops so it can't produce a broken file. Press Record again to start a new recording.
 - Storage: quality-based encoding uses fewer bits on static shots, so the size depends on the content. The worst case on the High setting (70 Mbps ceiling plus 8 channels of 24-bit audio) is about 36 GB per hour, and typical stage content should come in well under that. While recording, the Recorder shows the actual average data rate and how many hours of free space are left.
+- Making files smaller: the **Recording** section has seven quality settings, from Compact (up to 20 Mbps) to Very high (up to 90 Mbps), with two fixed rates. These figures are for video. Audio adds about 9.2 Mbps for 8 channels at 24-bit, or as little as 1.5 Mbps for 2 channels at 16-bit; choose these under **Audio channels** and **Audio bit depth**. The Player plays any of these and sends the recorded channels out on the matching SDI channels, with the rest silent.
+- Encoding: HEVC Main10 with B-frames and a keyframe every 2 seconds, plus one at the start of each 4-second segment so every segment plays on its own.
 
 ## Audio monitoring
 
