@@ -55,7 +55,7 @@ To update by hand instead, quit the app and replace it in Applications with the 
    Type a **Recording name** first (for example "Sunday 9am") and it becomes part of the folder name, such as `2026-12-06 09.00.00 - Sunday 9am`. The name also shows in both apps' recording lists.
 2. **Player Mac:** Open Timeshift Player. It connects to the first Recorder it finds. You can also type the Recorder's IP address. The newest recording is selected automatically.
 3. Choose the DeckLink output and press **Start Output**. The SDI output runs continuously. When paused, it holds the current frame and outputs silent audio.
-4. Transport keys:
+4. Transport keys (the defaults; change any of them in **Settings… → Shortcuts**):
    - **Space:** play/pause
    - **← / →:** step one frame
    - **Shift-← / →:** jump 10 seconds
@@ -63,6 +63,8 @@ To update by hand instead, quit the app and replace it in Applications with the 
    - **⌘L:** go to *N* minutes behind live
    - **[ / ]:** previous or next marker
    - **⌘G:** jump to a typed time
+   - **⇧M:** add a marker
+   - **M:** audio monitor on or off. Hold **M** and press **1–8** to mute or unmute that channel.
 5. **Go to a time:** Type in the field under the timecode and press Return. Colons separate time, and a period adds frames:
    - `1:23:45` is 1 hour, 23 minutes, 45 seconds.
    - `1:23` is 1 minute, 23 seconds.
@@ -73,6 +75,16 @@ To update by hand instead, quit the app and replace it in Applications with the 
    - `10:15 AM` is a time of day. The **1 frame** buttons beside it step one frame back or forward.
 
 Single-key shortcuts don't fire while you're typing in a text field.
+
+### Changing shortcuts
+
+Open **Settings…** (⌘,) in either app:
+- **Shortcuts** lists every action and its key. Click one and press the new key, with ⇧ ⌥ ⌃ ⌘ if you like. If another action already uses that key, you're asked whether to swap them. The **×** button removes a shortcut, and **Restore Defaults** puts everything back.
+- **Presets** gives each marker preset its own key. The first nine presets start as **1–9**.
+
+Recorder defaults: **⇧M** adds a marker and **1–9** add preset markers (both while recording), **M** turns the audio monitor on or off (hold **M** and press **1–8** to mute a channel), and **⇧E** exports the latest recording. Export asks first, showing the recording's name and where it will be saved, with the option to choose another location.
+
+Shortcuts are kept through updates.
 
 ## Starting from a cue
 
@@ -111,7 +123,7 @@ Anyone can add a marker:
 
 Markers and presets are stored on the Recorder and appear on every Player within about a second. They show as colored ticks on the timeline and in the marker list, where you can jump to them or edit their name and cue time. In the Player, each marker also shows its distance from the playhead: **+** for markers still ahead (counting down) and **−** for ones already passed (counting up). The next and previous markers also count down and up under the main timecode, and clicking either one jumps to it. The edit window takes a typed time, or **Use playhead** in the Player (**Use live point** on the Recorder). **Only the Recorder can delete markers.** A marker can only be edited on the computer that added it, and the Recorder can also edit markers added from Companion.
 
-- **Adding markers:** Click a preset button, press **1–9** for the first nine presets, press **M** for a plain marker, or type a custom label.
+- **Adding markers:** Click a preset button, press a preset's key (**1–9** for the first nine), press **⇧M** for a plain marker, or type a custom label.
 - **Presets:** Use **Edit Presets…** to add or remove presets. The changes are shared by every app.
   - Presets are stored in the Recorder's recordings folder (`marker-presets.json`), not in the app, so updating the apps never removes them. Markers are stored with each recording, so updates don't affect them either.
   - On the Recorder, **Export…** and **Import…** in Edit Presets save the presets to a file and load them back. Use this for a backup, or to copy your presets to another Recorder Mac.
@@ -190,8 +202,9 @@ Add Companion's Blackmagic ATEM connection, then create a Companion **Trigger** 
 Both apps have 8 channel meters with a monitor. The Recorder's is under its preview and plays the incoming SDI audio live. The Player's is under the transport controls and plays the program audio in sync with the picture. **Monitor** plays the program audio on the Mac's current sound output (speakers, headphones or whatever is selected in System Settings).
 
 - Click a channel number to mute or unmute it **in the monitor only**. Option-click to hear just that channel.
+- Keyboard: **M** turns the monitor on or off. Hold **M** and press **1–8** to mute or unmute that channel.
 - Odd channels play on the left and even on the right. Turn on **Mono** to hear every channel in both ears.
-- Muting never affects the recording or the SDI output. All 8 channels are always recorded and played out.
+- Muting never affects the recording or the SDI output.
 
 ## Captions
 
