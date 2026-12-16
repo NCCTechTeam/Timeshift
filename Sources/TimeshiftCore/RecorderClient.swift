@@ -13,6 +13,10 @@ public final class RecorderClient {
         configuration.timeoutIntervalForResource = 600
         configuration.httpMaximumConnectionsPerHost = 2
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // Lets the Recorder show which computer is connected.
+        let name = (Host.current().localizedName ?? "Timeshift Player")
+            .addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(.init(charactersIn: " -_.'"))) ?? "Timeshift Player"
+        configuration.httpAdditionalHeaders = ["X-Timeshift-Client": name]
         self.session = URLSession(configuration: configuration)
     }
 
@@ -35,16 +39,29 @@ public final class RecorderClient {
         return try Timeshift.jsonDecoder.decode(T.self, from: data)
     }
 
+    // Recording IDs and segment names become folder and file names on this Mac, so anything that
+    // could point outside the cache folder is refused.
+
     public func sessions() async throws -> [SessionInfo] {
-        try await get("api/sessions")
+        let list: [SessionInfo] = try await get("api/sessions")
+        return list.filter(\.hasSafeID)
     }
 
     public func session(id: String) async throws -> SessionInfo {
-        try await get("api/sessions/\(id)")
+        guard Timeshift.isSafeFolderName(id) else { throw URLError(.badURL) }
+        let info: SessionInfo = try await get("api/sessions/\(id)")
+        guard info.id == id else { throw URLError(.cannotParseResponse) }
+        return info
     }
 
-    public func segments(sessionID: String, from index: Int) async throws -> [SegmentInfo] {
-        try await get("api/sessions/\(sessionID)/segments", query: [URLQueryItem(name: "from", value: String(index))])
+    /// `rendition` nil is the full-size recording; "1080" is the smaller copy.
+    public func segments(sessionID: String, from index: Int, rendition: String? = nil) async throws -> [SegmentInfo] {
+        guard Timeshift.isSafeFolderName(sessionID) else { throw URLError(.badURL) }
+        var query = [URLQueryItem(name: "from", value: String(index))]
+        if let rendition { query.append(URLQueryItem(name: "rendition", value: rendition)) }
+        let list: [SegmentInfo] = try await get("api/sessions/\(sessionID)/segments", query: query)
+        guard list.allSatisfy(\.hasSafeFileName) else { throw URLError(.cannotParseResponse) }
+        return list
     }
 
     public func markers(sessionID: String) async throws -> [Marker] {
@@ -77,8 +94,11 @@ public final class RecorderClient {
     }
 
     /// Downloads a segment to `destination` (replacing any existing file).
-    public func download(sessionID: String, segment: SegmentInfo, to destination: URL) async throws {
-        let url = baseURL.appendingPathComponent("api/sessions/\(sessionID)/segments/\(segment.index)")
+    public func download(sessionID: String, segment: SegmentInfo, rendition: String? = nil, to destination: URL) async throws {
+        var components = URLComponents(url: baseURL.appendingPathComponent("api/sessions/\(sessionID)/segments/\(segment.index)"),
+                                       resolvingAgainstBaseURL: false)!
+        if let rendition { components.queryItems = [URLQueryItem(name: "rendition", value: rendition)] }
+        let url = components.url!
         let (temporary, response) = try await session.download(from: url)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             try? FileManager.default.removeItem(at: temporary)

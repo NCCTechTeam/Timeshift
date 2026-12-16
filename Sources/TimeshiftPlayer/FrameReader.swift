@@ -26,6 +26,8 @@ final class SegmentReader {
     private var audioFIFO: [Int32] = []        // interleaved, sourceChannels wide
     private var audioFIFOStart = 0             // sample index (from segment start) of audioFIFO[0]
     private var audioFinished = false
+    /// Last sample written for each output channel, to cover a short gap at the end of a segment.
+    private var lastSamples: [Int32]?
 
     init?(url: URL, segment: SegmentInfo, startLocalFrame: Int, frameDuration: Int64, timeScale: Int64) {
         self.segment = segment
@@ -143,6 +145,18 @@ final class SegmentReader {
             }
             audioFIFO.removeFirst(frames * sourceChannels)
             audioFIFOStart += frames
+            let last = offset + frames - 1
+            lastSamples = Array(result[(last * outChannels)..<((last + 1) * outChannels)])
+
+            // Recordings made before v0.4.1 have each segment's last ~32 samples (under a
+            // millisecond) cut off when read back. Filling that with silence clicks, so hold
+            // the last sample instead.
+            let missing = count - offset - frames
+            if audioFinished, missing > 0, missing <= 256, let lastSamples {
+                for i in (offset + frames)..<count {
+                    for c in 0..<outChannels { result[i * outChannels + c] = lastSamples[c] }
+                }
+            }
         }
         return result
     }

@@ -7,14 +7,32 @@ import TimeshiftCore
 struct RecorderApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var engine = RecorderEngine()
+    @StateObject private var updater = Updater(appName: "Timeshift Recorder", assetKeyword: "recorder")
 
     var body: some Scene {
         WindowGroup("Timeshift Recorder") {
             RecorderView(engine: engine)
                 .frame(minWidth: 900, minHeight: 640)
-                .onAppear { appDelegate.engine = engine }
+                .onAppear {
+                    appDelegate.engine = engine
+                    let recorder = engine
+                    updater.busyReason = {
+                        recorder.isRecording || recorder.isStopping ? "A recording is in progress." : nil
+                    }
+                    updater.start()
+                }
         }
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Task { await updater.check(manual: true) } }
+                    .disabled(updater.isChecking || updater.isInstalling)
+            }
+        }
+
+        Settings {
+            RecorderSettingsView(engine: engine, updater: updater)
+        }
     }
 }
 
@@ -42,11 +60,14 @@ struct RecorderView: View {
     @ObservedObject var engine: RecorderEngine
     @State private var exportProgress: Double?
     @State private var exportMessage = ""
+    @State private var trimSession: SessionInfo?
 
     var body: some View {
         HSplitView {
             VStack(alignment: .leading, spacing: 14) {
                 PreviewView(sink: engine.preview)
+                    .onChange(of: engine.exportLatestRequest) { _ in exportLatest() }
+                    .sheet(item: $trimSession) { session in TrimView(engine: engine, session: session) }
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .overlay(alignment: .topLeading) { signalBadge.padding(8) }
                     .overlay(alignment: .topTrailing) {
@@ -100,14 +121,18 @@ struct RecorderView: View {
                             nominalFPS: engine.markerSession?.nominalFPS ?? 30,
                             session: engine.markerSession,
                             canAdd: engine.isRecording,
-                            canRename: { engine.canRename($0) },
-                            addHint: engine.isRecording ? "Keys 1–9 or M add at the live point" : "Start recording to add markers",
+                            canEdit: { engine.canRename($0) },
+                            addHint: engine.isRecording ? "Preset keys or \(engine.shortcuts.display("addMarker")) add at the live point" : "Start recording to add markers",
                             onAddPreset: { engine.addMarker(preset: $0) },
                             onAddCustom: { engine.addMarker(label: $0, color: $1) },
-                            onRename: { engine.renameMarker($0, to: $1) },
+                            onEdit: { engine.editMarker($0, label: $1, frame: $2) },
+                            currentFrame: { engine.liveFrame() },
+                            currentFrameTitle: "Use live point",
                             onDelete: { engine.deleteMarker($0) },
                             onCreatePreset: { engine.createPreset(label: $0, color: $1) },
-                            onDeletePreset: { engine.deletePreset($0) })
+                            onDeletePreset: { engine.deletePreset($0) },
+                            onExportPresets: { engine.exportPresets() },
+                            onImportPresets: { engine.importPresets() })
                     .frame(minHeight: 220)
 
                 if !engine.statusMessage.isEmpty {
@@ -145,7 +170,7 @@ struct RecorderView: View {
 
     private var settingsPanel: some View {
         Form {
-            Section("Input") {
+            CollapsibleSection("Input", key: "input") {
                 Picker("Device", selection: $engine.selectedDeviceID) {
                     if engine.devices.isEmpty { Text("No capture devices").tag("") }
                     ForEach(engine.devices, id: \.identifier) { device in
@@ -158,13 +183,31 @@ struct RecorderView: View {
                 Text(engine.driverMessage).font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("Recording") {
+            CollapsibleSection("Recording", key: "recording") {
                 Picker("Quality", selection: $engine.preset) {
                     ForEach(EncodingPreset.allCases) { preset in
                         Text(preset.title).tag(preset)
                     }
                 }
                 .disabled(engine.isRecording)
+                Picker("Audio channels", selection: $engine.audioChannelCount) {
+                    Text("2 (SDI 1–2)").tag(2)
+                    Text("4 (SDI 1–4)").tag(4)
+                    Text("8 (SDI 1–8)").tag(8)
+                }
+                .disabled(engine.isRecording)
+                Picker("Audio bit depth", selection: $engine.audioBitDepth) {
+                    Text("16-bit").tag(16)
+                    Text("24-bit").tag(24)
+                }
+                .pickerStyle(.segmented)
+                .disabled(engine.isRecording)
+                Toggle("Also record a 1080 copy (4K input only)", isOn: $engine.record1080Copy)
+                    .disabled(engine.isRecording)
+                Text("Players set to download 1080 get this smaller copy (about a third of the 4K data rate, up to \(engine.smallCopyCeiling / 1_000_000) Mbps). It's kept beside the 4K copy in a \"1080\" folder inside each recording.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("Video data rates are for the picture only. Audio adds \(String(format: "%.1f", Double(engine.audioBitrate) / 1_000_000)) Mbps, uncompressed. The meters always show SDI 1–8.")
+                    .font(.caption).foregroundStyle(.secondary)
                 if engine.isRecording {
                     if !engine.encoderMode.isEmpty {
                         Text(engine.encoderMode).font(.caption).foregroundStyle(.secondary)
@@ -190,12 +233,23 @@ struct RecorderView: View {
                 }
             }
 
-            Section("Network") {
+            CollapsibleSection("Network", key: "network") {
                 Text(engine.serverStatus).font(.caption)
-                Text("\(engine.connectedPlayers) active transfer(s)").font(.caption).foregroundStyle(.secondary)
+                Text("\(engine.connectedPlayers) open connection(s)").font(.caption).foregroundStyle(.secondary)
+                if engine.networkClients.isEmpty {
+                    Text("No Players connected").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(engine.networkClients) { client in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(client.displayName).font(.caption.bold())
+                        Text(String(format: "%d open  ·  %d requests/min  ·  %.1f Mbps", client.openConnections,
+                                    client.requestsPerMinute, client.megabitsPerSecond))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
             }
 
-            Section("Recordings") {
+            CollapsibleSection("Recordings", key: "recordings") {
                 if engine.sessions.isEmpty {
                     Text("No recordings yet").foregroundStyle(.secondary)
                 }
@@ -203,11 +257,16 @@ struct RecorderView: View {
                     HStack {
                         VStack(alignment: .leading) {
                             Text(session.displayTitle)
-                            Text("\(TimeFormat.duration(session.publishedDuration))  ·  \(session.formatName)")
+                            Text("\(TimeFormat.duration(session.publishedDuration))  ·  \(session.formatName)"
+                                 + (session.trimmedAt != nil ? "  ·  trimmed" : "")
+                                 + (session.has1080Copy ? "  ·  + 1080" : ""))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         if !session.isRecording {
+                            Button("Trim…") { trimSession = session }
+                                .disabled(exportProgress != nil || session.publishedFrames == 0)
+                                .help("Keep only the part between two markers and delete the rest")
                             Button("Export…") { export(session) }
                                 .disabled(exportProgress != nil)
                         }
@@ -215,6 +274,13 @@ struct RecorderView: View {
                 }
                 if let exportProgress {
                     ProgressView(value: exportProgress) { Text("Exporting…").font(.caption) }
+                }
+                Toggle("After each recording stops, keep only between two markers", isOn: $engine.autoTrimEnabled)
+                if engine.autoTrimEnabled {
+                    TextField("From marker", text: $engine.autoTrimStartLabel)
+                    TextField("Until marker", text: $engine.autoTrimEndLabel)
+                    Text("Everything before “\(engine.autoTrimStartLabel)” and after “\(engine.autoTrimEndLabel)” is deleted for good (4K and 1080). If a recording is missing either marker, nothing is deleted.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if !exportMessage.isEmpty {
                     Text(exportMessage).font(.caption).foregroundStyle(.secondary)
@@ -224,11 +290,64 @@ struct RecorderView: View {
         .formStyle(.grouped)
     }
 
-    private func export(_ session: SessionInfo) {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.quickTimeMovie]
-        panel.nameFieldStringValue = "\(session.id).mov"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+    /// Where "export latest" saves: the folder of the last export, or Movies.
+    private var exportFolder: URL {
+        if let path = UserDefaults.standard.string(forKey: "exportFolder"),
+           FileManager.default.fileExists(atPath: path) {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
+    }
+
+    /// The export-latest shortcut: confirm with the recording's name, then export.
+    private func exportLatest() {
+        let alert = NSAlert()
+        guard exportProgress == nil else {
+            alert.messageText = "An export is already running."
+            _ = alert.runModal()
+            return
+        }
+        guard let session = engine.sessions.first(where: { !$0.isRecording && $0.publishedFrames > 0 }) else {
+            alert.messageText = "There's no finished recording to export yet."
+            _ = alert.runModal()
+            return
+        }
+        let folder = exportFolder
+        alert.messageText = "Export the latest recording?"
+        alert.informativeText = "“\(session.displayTitle)”\n\(TimeFormat.duration(session.publishedDuration))  ·  \(session.formatName)\n\nIt will be saved to \(folder.path)."
+        alert.addButton(withTitle: "Export")
+        alert.addButton(withTitle: "Choose Location…")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            var url = folder.appendingPathComponent("\(session.id).mov")
+            var number = 2
+            while FileManager.default.fileExists(atPath: url.path) {
+                url = folder.appendingPathComponent("\(session.id) \(number).mov")
+                number += 1
+            }
+            export(session, to: url)
+        case .alertSecondButtonReturn:
+            export(session)
+        default:
+            break
+        }
+    }
+
+    /// Exports a recording as one .mov (plus marker files). Without `url`, asks where to save.
+    private func export(_ session: SessionInfo, to chosenURL: URL? = nil) {
+        let url: URL
+        if let chosenURL {
+            url = chosenURL
+        } else {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.quickTimeMovie]
+            panel.nameFieldStringValue = "\(session.id).mov"
+            panel.directoryURL = exportFolder
+            guard panel.runModal() == .OK, let picked = panel.url else { return }
+            url = picked
+        }
+        UserDefaults.standard.set(url.deletingLastPathComponent().path, forKey: "exportFolder")
         let segments = engine.store.segments(session.id)
         let folder = engine.store.folder(for: session.id)
         exportProgress = 0
@@ -238,13 +357,22 @@ struct RecorderView: View {
                 try await SegmentExporter.export(segments: segments, in: folder, session: session, to: url) { value in
                     DispatchQueue.main.async { exportProgress = value }
                 }
-                let markers = engine.store.markers(session.id)
+                // A trimmed recording's file starts at its first kept segment: list only markers inside
+                // it, and place them in the EDL relative to the file's start.
+                let firstFrame = segments.first?.startFrame ?? 0
+                let lastFrame = segments.last?.endFrame ?? 0
+                let markers = engine.store.markers(session.id).filter { $0.frame >= firstFrame && $0.frame < lastFrame }
+                let edlMarkers = markers.map { marker -> Marker in
+                    var shifted = marker
+                    shifted.frame -= firstFrame
+                    return shifted
+                }
                 if !markers.isEmpty {
                     let base = url.deletingPathExtension()
                     let title = base.lastPathComponent
                     try? MarkerExport.csv(markers, session: session)
                         .write(to: base.appendingPathExtension("markers.csv"), atomically: true, encoding: .utf8)
-                    try? MarkerExport.resolveEDL(markers, session: session, title: title)
+                    try? MarkerExport.resolveEDL(edlMarkers, session: session, title: title)
                         .write(to: base.appendingPathExtension("markers.edl"), atomically: true, encoding: .utf8)
                 }
                 await MainActor.run {
@@ -262,26 +390,22 @@ struct RecorderView: View {
     }
 }
 
-struct AudioMeters: View {
-    let levels: [Float]
+/// The Recorder's Settings window.
+struct RecorderSettingsView: View {
+    @ObservedObject var engine: RecorderEngine
+    @ObservedObject var updater: Updater
 
     var body: some View {
-        HStack(spacing: 10) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { index, level in
-                VStack(spacing: 3) {
-                    GeometryReader { geometry in
-                        let fraction = CGFloat(max(0, min(1, (level + 60) / 60)))
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 2).fill(Color.gray.opacity(0.25))
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(level > -6 ? Color.red : (level > -18 ? Color.yellow : Color.green))
-                                .frame(width: geometry.size.width * fraction)
-                        }
-                    }
-                    .frame(height: 8)
-                    Text("Ch \(index + 1)").font(.caption2).foregroundStyle(.secondary)
-                }
-            }
+        TabView {
+            ShortcutsSettingsView(store: engine.shortcuts, sections: ["Markers", "Audio monitor", "Recordings"],
+                                  note: "Hold the audio monitor key and press 1–8 to mute or unmute that channel.")
+                .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+            ShortcutsSettingsView(store: engine.shortcuts, sections: [ShortcutStore.presetSection],
+                                  note: "Each preset marker can have its own key. Preset keys work while recording. Add, rename or remove presets with Edit Presets… in the Markers panel.")
+                .tabItem { Label("Presets", systemImage: "bookmark") }
+            UpdateSettingsView(updater: updater)
+                .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
         }
+        .frame(width: 560, height: 520)
     }
 }

@@ -14,6 +14,15 @@ BIN="$(swift build -c release --scratch-path "$SCRATCH" --show-bin-path)"
 
 mkdir -p "$OUT"
 
+# The Companion module package ships inside the Player (Settings → Companion → Save Companion Module…).
+# If the module's source folder sits next to this one, use its newest package.
+MODULE_DIR="../companion-module-ncc-timeshift"
+NEWEST_MODULE="$(ls -t "$MODULE_DIR"/ncc-timeshift-*.tgz 2>/dev/null | head -n 1 || true)"
+if [ -n "$NEWEST_MODULE" ]; then
+    rm -f Support/Companion/ncc-timeshift-*.tgz
+    cp "$NEWEST_MODULE" Support/Companion/
+fi
+
 make_app() {
     local product="$1" display="$2" plist="$3" iconset="$4"
     local app="$OUT/$display.app"
@@ -23,6 +32,10 @@ make_app() {
     cp "$BIN/$product" "$app/Contents/MacOS/$product"
     cp "$plist" "$app/Contents/Info.plist"
     iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+    if [ "$product" = "TimeshiftPlayer" ] && ls Support/Companion/ncc-timeshift-*.tgz >/dev/null 2>&1; then
+        mkdir -p "$app/Contents/Resources/Companion"
+        cp Support/Companion/ncc-timeshift-*.tgz "$app/Contents/Resources/Companion/"
+    fi
     codesign --force --sign - "$app"
     # A zip copies cleanly between Macs (OneDrive can damage .app bundles).
     rm -f "$OUT/$display.zip"

@@ -10,6 +10,10 @@ final class Segmenter {
     private let folder: URL
     private let framesPerSegment: Int
     private let frameDuration: CMTime
+    /// Time scale for the movie and video track. Matching the input's (e.g. 30000 for 29.97)
+    /// keeps durations exact; AVFoundation's default of 600 rounds them, and players then cut
+    /// the last few audio samples off each segment, which clicks.
+    private let timeScale: CMTimeScale
     private let queue = DispatchQueue(label: "timeshift.segmenter")
     private let pendingFinishes = DispatchGroup()
     private let audioFormat: CMAudioFormatDescription
@@ -21,27 +25,34 @@ final class Segmenter {
     private var segmentStartFrame = 0
     private var framesInSegment = 0
     private var samplesInSegment = 0
+    /// With B-frames, frames come back from the encoder out of capture order. Audio is held here
+    /// and written strictly in capture order.
+    private var pendingAudio: [Int: CapturedFrame] = [:]
+    private var nextAudioFrame = 0
 
     /// Called on a background queue when a segment file is complete.
     var onSegmentFinished: ((SegmentInfo) -> Void)?
     /// Called on a background queue when something goes wrong.
     var onError: ((String) -> Void)?
 
-    init(folder: URL, framesPerSegment: Int, frameDuration: Int64, timeScale: Int64) throws {
+    init(folder: URL, framesPerSegment: Int, frameDuration: Int64, timeScale: Int64,
+         audioChannels: Int, audioBitsPerSample: Int) throws {
         self.folder = folder
         self.framesPerSegment = framesPerSegment
         self.frameDuration = CMTime(value: frameDuration, timescale: CMTimeScale(timeScale))
+        self.timeScale = CMTimeScale(timeScale)
 
-        let channels = UInt32(Timeshift.storedAudioChannels)
+        let channels = UInt32(audioChannels)
+        let bytesPerSample = UInt32(audioBitsPerSample / 8)
         var description = AudioStreamBasicDescription(
             mSampleRate: Float64(Timeshift.audioSampleRate),
             mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: 3 * channels,
+            mBytesPerPacket: bytesPerSample * channels,
             mFramesPerPacket: 1,
-            mBytesPerFrame: 3 * channels,
+            mBytesPerFrame: bytesPerSample * channels,
             mChannelsPerFrame: channels,
-            mBitsPerChannel: 24,
+            mBitsPerChannel: UInt32(audioBitsPerSample),
             mReserved: 0)
         var layout = AudioChannelLayout()
         layout.mChannelLayoutTag = kAudioChannelLayoutTag_DiscreteInOrder | channels
@@ -81,15 +92,20 @@ final class Segmenter {
                 openSegment(videoFormat: videoFormat, startFrame: frame.frameIndex)
             }
         }
-        // Without an open segment (no video yet), the frame can't be stored.
-        guard writer != nil else { return }
+        // Without an open segment (no video yet), the frame can't be stored. A frame from before
+        // the current segment (shouldn't happen) can't be added to a finished file either.
+        guard writer != nil, frame.frameIndex >= segmentStartFrame else { return }
 
         if let video, let videoInput {
+            // Shift the encoder's timestamps so each segment starts at zero. The decode time is
+            // kept relative to the presentation time, which B-frames need.
             let localFrame = Int64(frame.frameIndex - segmentStartFrame)
+            let offset = CMTime(value: Int64(segmentStartFrame) * frameDuration.value, timescale: frameDuration.timescale)
+            let encodedDTS = CMSampleBufferGetDecodeTimeStamp(video)
             var timing = CMSampleTimingInfo(duration: frameDuration,
                                             presentationTimeStamp: CMTime(value: localFrame * frameDuration.value,
                                                                           timescale: frameDuration.timescale),
-                                            decodeTimeStamp: .invalid)
+                                            decodeTimeStamp: encodedDTS.isValid ? CMTimeSubtract(encodedDTS, offset) : .invalid)
             var retimed: CMSampleBuffer?
             CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault,
                                                   sampleBuffer: video,
@@ -104,15 +120,23 @@ final class Segmenter {
         }
         framesInSegment += 1
 
-        if frame.audioSampleFrames > 0, let audioInput,
-           let audioBuffer = makeAudioBuffer(frame.audio, sampleFrames: frame.audioSampleFrames,
-                                             at: CMTime(value: Int64(samplesInSegment),
-                                                        timescale: CMTimeScale(Timeshift.audioSampleRate))) {
-            if audioInput.isReadyForMoreMediaData {
-                audioInput.append(audioBuffer)
-            }
-            samplesInSegment += frame.audioSampleFrames
+        // Write audio in capture order: everything up to the first frame still missing.
+        pendingAudio[frame.frameIndex] = frame
+        while let next = pendingAudio.removeValue(forKey: nextAudioFrame) {
+            writeAudio(next)
+            nextAudioFrame += 1
         }
+    }
+
+    private func writeAudio(_ frame: CapturedFrame) {
+        guard frame.audioSampleFrames > 0, let audioInput,
+              let audioBuffer = makeAudioBuffer(frame.audio, sampleFrames: frame.audioSampleFrames,
+                                                at: CMTime(value: Int64(samplesInSegment),
+                                                           timescale: CMTimeScale(Timeshift.audioSampleRate))) else { return }
+        if audioInput.isReadyForMoreMediaData {
+            audioInput.append(audioBuffer)
+        }
+        samplesInSegment += frame.audioSampleFrames
     }
 
     private func openSegment(videoFormat: CMFormatDescription, startFrame: Int) {
@@ -120,8 +144,10 @@ final class Segmenter {
         try? FileManager.default.removeItem(at: partURL)
         do {
             let writer = try AVAssetWriter(outputURL: partURL, fileType: .mov)
+            writer.movieTimeScale = timeScale
             let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: videoFormat)
             videoInput.expectsMediaDataInRealTime = true
+            videoInput.mediaTimeScale = timeScale
             let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormat)
             audioInput.expectsMediaDataInRealTime = true
             guard writer.canAdd(videoInput), writer.canAdd(audioInput) else {
@@ -141,6 +167,9 @@ final class Segmenter {
             segmentStartFrame = startFrame
             framesInSegment = 0
             samplesInSegment = 0
+            // Audio for earlier frames belongs to earlier segments; anything still waiting is dropped.
+            pendingAudio = pendingAudio.filter { $0.key >= startFrame }
+            nextAudioFrame = startFrame
         } catch {
             onError?("Couldn't create segment file: \(error.localizedDescription)")
         }

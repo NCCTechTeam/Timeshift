@@ -103,6 +103,35 @@ Every recording a Player plays from the Recorder is also kept on that Player Mac
 - **Make sure the copy is complete.** On Saturday, keep the Player connected with the recording selected until **Downloaded** matches **Recorded**. If a copy is incomplete, the Player says so, and connecting to the Recorder again finishes it.
 - **Read-only.** Markers and captions on a downloaded copy can't be edited, because the copy is refreshed from the Recorder on the next connection.
 
+## Trimming a recording
+
+To keep only part of a finished recording, for example from **Sermon start** to **Sermon end**, click **Trim…** next to it in the Recorder's **Recordings** list. Choose the markers to keep from and until (or the beginning or end), check what will be kept and deleted, and confirm. Everything outside that range is **permanently deleted** from both the 4K and 1080 copies. Video is stored in 4-second pieces, so up to 4 seconds beyond each marker may be kept.
+
+To do this automatically, turn on **After each recording stops, keep only between two markers** under **Recordings**, and type the two marker names. When a recording stops, it's trimmed to the first start marker and the first end marker after it. If either marker is missing, nothing is deleted and the Recorder says so.
+
+Timecodes, markers and captions don't move after trimming. Players remove the trimmed parts from their downloaded copies the next time they connect. An export of a trimmed recording starts at the first kept piece, and its marker EDL is lined up to match.
+
+## When downloads start
+
+In the Player's **Settings… › Downloads**, choose what happens when a new recording appears:
+
+- **Download right away**, from the beginning.
+- **Wait for a marker**, such as **Walk-in**, then download from a set time before it (30 seconds by default; 0 starts at the marker). Nothing downloads until that marker is added on the Recorder, a Player or Companion. If the marker appears more than once, the first one counts. **Start Now…** stops waiting and lets you pick a start.
+- **Ask where to start each time** (the start chooser).
+
+A recording this Player has already started keeps its start; use **Change Start…** to move it. A new recording that starts while one is open still just shows **New recording started — switch**.
+
+## 4K or 1080 downloads
+
+With 4K input, the Recorder also records a smaller **1080 copy** at the same time (turn this off under **Recording** on the Recorder). It's about a third of the 4K data rate, has the same audio and frame numbers, and sits in a `1080` folder inside each recording.
+
+Each Player chooses which copy it downloads:
+
+- **Venue default:** in the Player's **Settings… › Downloads**, choose **4K** or **1080**. New recordings download at that size automatically.
+- **One recording:** use the **Size** switch next to the recording list. The choice is remembered for that recording only.
+
+A Player playing the 1080 copy outputs 1080 at the recording's frame rate (for example 1080p29.97 for a 2160p29.97 recording), and the key output follows. The switcher input it feeds must accept 1080 (ATEM Constellation 4K inputs convert HD up to Ultra HD). Recordings without a 1080 copy (1080 input, or recorded with the copy turned off) always download at full size. **Downloaded** plays whichever copy the Player has.
+
 ## Info
 
 The Player's **Info** tab shows:
@@ -152,6 +181,10 @@ http://RECORDER-IP:8765/api/markers/add?preset=Song&offset=-5
 #### Recorder status (for button feedback)
 
 `GET http://RECORDER-IP:8765/api/status` returns whether it's recording, the elapsed time, the recording name, the input format, free space and how many Players are connected. Starting and stopping recording can't be done from Companion, on purpose.
+
+### Companion module
+
+The Player includes a Timeshift module for Companion. In the Player's **Settings… › Companion**, click **Save Companion Module…**, then in Companion go to **Modules**, choose **Import module package** and pick the saved `.tgz` file. You can also use Companion's Generic HTTP module with the requests below.
 
 ### Controlling the Player from Companion
 

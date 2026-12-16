@@ -65,13 +65,13 @@ public struct MarkerPreset: Codable, Identifiable, Hashable {
         MarkerPreset(label: "Song", color: "purple"),
         MarkerPreset(label: "Announcements", color: "yellow"),
         MarkerPreset(label: "Sermon start", color: "blue"),
-        MarkerPreset(label: "Baptism", color: "orange"),
+        MarkerPreset(label: "Worship", color: "orange"),
         MarkerPreset(label: "Issue", color: "red"),
     ]
 }
 
 public enum MarkerColor {
-    public static let all = ["red", "orange", "yellow", "green", "blue", "purple"]
+    public static let all = ["red", "orange", "yellow", "green", "blue", "purple", "gray"]
 
     public static func color(_ name: String) -> Color {
         switch name.lowercased() {
@@ -80,6 +80,7 @@ public enum MarkerColor {
         case "yellow": return .yellow
         case "green": return .green
         case "purple": return .purple
+        case "gray": return Color(white: 0.35)
         default: return .blue
         }
     }
@@ -97,6 +98,7 @@ public enum MarkerColor {
         case "yellow": return "ResolveColorYellow"
         case "green": return "ResolveColorGreen"
         case "purple": return "ResolveColorPurple"
+        case "gray": return "ResolveColorCocoa"   // Resolve has no gray; Cocoa is the darkest
         default: return "ResolveColorBlue"
         }
     }
@@ -113,7 +115,11 @@ public enum MarkerExport {
                 TimeFormat.clock(session.wallClock(forFrame: marker.frame)),
                 marker.label,
                 marker.author,
-            ].map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+            ].map { field -> String in
+                // A leading = + - @ would make a spreadsheet run the label as a formula.
+                let safe = field.first.map { "=+-@".contains($0) } == true ? "'" + field : field
+                return "\"" + safe.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            }
             lines.append(fields.joined(separator: ","))
         }
         return lines.joined(separator: "\n") + "\n"
@@ -127,6 +133,7 @@ public enum MarkerExport {
             let start = TimeFormat.timecode(frame: marker.frame, nominalFPS: session.nominalFPS)
             let end = TimeFormat.timecode(frame: marker.frame + 1, nominalFPS: session.nominalFPS)
             let label = marker.label.replacingOccurrences(of: "|", with: "/")
+                .components(separatedBy: .newlines).joined(separator: " ")
             lines.append(String(format: "%03d", number + 1) + "  001      V     C        \(start) \(end) \(start) \(end)  ")
             lines.append(" |C:\(MarkerColor.resolveName(marker.color)) |M:\(label) |D:1")
             lines.append("")
@@ -145,47 +152,62 @@ public struct MarkerPanel: View {
     let session: SessionInfo?
     let canAdd: Bool
     let canDelete: Bool
-    let canRename: (Marker) -> Bool
+    let canEdit: (Marker) -> Bool
     let addHint: String
     let onAddPreset: (MarkerPreset) -> Void
     let onAddCustom: (String, String) -> Void
-    let onRename: (Marker, String) -> Void
+    let onEdit: (Marker, String, Int) -> Void
+    let currentFrame: (() -> Int?)?
+    let currentFrameTitle: String
+    /// When set (the Player's playhead), each marker shows how far ahead (+) or behind (−) it is.
+    let referenceFrame: Int?
     let onDelete: (Marker) -> Void
     let onJump: ((Marker) -> Void)?
     let onCreatePreset: (String, String) -> Void
     let onDeletePreset: (MarkerPreset) -> Void
+    let onExportPresets: (() -> Void)?
+    let onImportPresets: (() -> Void)?
 
     @State private var customLabel = ""
     @State private var customColor = "blue"
     @State private var editingPresets = false
-    @State private var renaming: Marker?
-    @State private var renameText = ""
+    @State private var editing: Marker?
 
     public init(markers: [Marker], presets: [MarkerPreset], nominalFPS: Int, session: SessionInfo?,
-                canAdd: Bool, canDelete: Bool = true, canRename: @escaping (Marker) -> Bool = { _ in true },
+                canAdd: Bool, canDelete: Bool = true, canEdit: @escaping (Marker) -> Bool = { _ in true },
                 addHint: String,
                 onAddPreset: @escaping (MarkerPreset) -> Void,
                 onAddCustom: @escaping (String, String) -> Void,
-                onRename: @escaping (Marker, String) -> Void,
+                onEdit: @escaping (Marker, String, Int) -> Void,
+                currentFrame: (() -> Int?)? = nil,
+                currentFrameTitle: String = "Use playhead",
+                referenceFrame: Int? = nil,
                 onDelete: @escaping (Marker) -> Void,
                 onJump: ((Marker) -> Void)? = nil,
                 onCreatePreset: @escaping (String, String) -> Void,
-                onDeletePreset: @escaping (MarkerPreset) -> Void) {
+                onDeletePreset: @escaping (MarkerPreset) -> Void,
+                onExportPresets: (() -> Void)? = nil,
+                onImportPresets: (() -> Void)? = nil) {
         self.markers = markers
         self.presets = presets
         self.nominalFPS = nominalFPS
         self.session = session
         self.canAdd = canAdd
         self.canDelete = canDelete
-        self.canRename = canRename
+        self.canEdit = canEdit
         self.addHint = addHint
         self.onAddPreset = onAddPreset
         self.onAddCustom = onAddCustom
-        self.onRename = onRename
+        self.onEdit = onEdit
+        self.currentFrame = currentFrame
+        self.currentFrameTitle = currentFrameTitle
+        self.referenceFrame = referenceFrame
         self.onDelete = onDelete
         self.onJump = onJump
         self.onCreatePreset = onCreatePreset
         self.onDeletePreset = onDeletePreset
+        self.onExportPresets = onExportPresets
+        self.onImportPresets = onImportPresets
     }
 
     public var body: some View {
@@ -221,18 +243,24 @@ public struct MarkerPanel: View {
                                 .help("Go to this marker")
                         }
                         Button {
-                            renameText = marker.label
-                            renaming = marker
+                            editing = marker
                         } label: { Image(systemName: "pencil") }
                             .buttonStyle(.borderless)
-                            .help(canRename(marker) ? "Rename" : "Only the computer that added this marker can rename it")
-                            .disabled(!canRename(marker))
+                            .help(canEdit(marker) ? "Edit the name or time" : "Only the computer that added this marker can edit it")
+                            .disabled(!canEdit(marker))
                         Circle().fill(MarkerColor.color(marker.color)).frame(width: 10, height: 10)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(marker.label).lineLimit(1)
                             Text(detail(for: marker)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
+                        if let referenceFrame {
+                            let offset = marker.frame - referenceFrame
+                            Text(TimeFormat.signedTimecode(frames: offset, nominalFPS: nominalFPS))
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(offset > 0 ? Color.green : (offset < 0 ? Color.secondary : Color.accentColor))
+                                .help(offset > 0 ? "Time until this marker" : "Time since this marker")
+                        }
                         if canDelete {
                             Button { onDelete(marker) } label: { Image(systemName: "trash") }
                                 .buttonStyle(.borderless)
@@ -247,17 +275,14 @@ public struct MarkerPanel: View {
             .frame(minHeight: 120)
         }
         .sheet(isPresented: $editingPresets) {
-            PresetEditor(presets: presets, onCreate: onCreatePreset, onDelete: onDeletePreset)
+            PresetEditor(presets: presets, onCreate: onCreatePreset, onDelete: onDeletePreset,
+                         onExport: onExportPresets, onImport: onImportPresets)
         }
-        .alert("Rename marker", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-            TextField("Label", text: $renameText)
-            Button("Save") {
-                if let renaming, !renameText.trimmingCharacters(in: .whitespaces).isEmpty {
-                    onRename(renaming, renameText)
-                }
-                renaming = nil
+        .sheet(item: $editing) { marker in
+            MarkerEditor(marker: marker, session: session, nominalFPS: nominalFPS,
+                         currentFrame: currentFrame, currentFrameTitle: currentFrameTitle) { label, frame in
+                onEdit(marker, label, frame)
             }
-            Button("Cancel", role: .cancel) { renaming = nil }
         }
     }
 
@@ -273,6 +298,75 @@ public struct MarkerPanel: View {
         if let session { parts.append(TimeFormat.clock(session.wallClock(forFrame: marker.frame))) }
         parts.append(marker.author)
         return parts.joined(separator: "  ·  ")
+    }
+}
+
+/// Edits a marker's name and cue time.
+private struct MarkerEditor: View {
+    let marker: Marker
+    let session: SessionInfo?
+    let nominalFPS: Int
+    let currentFrame: (() -> Int?)?
+    let currentFrameTitle: String
+    let onSave: (String, Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var label = ""
+    @State private var timeText = ""
+    @State private var problem = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit Marker").font(.title3.bold())
+            TextField("Name", text: $label)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                TextField("Time", text: $timeText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospacedDigit())
+                    .frame(width: 160)
+                if let currentFrame {
+                    Button(currentFrameTitle) {
+                        if let frame = currentFrame() {
+                            timeText = TimeFormat.timecode(frame: frame, nominalFPS: nominalFPS)
+                        }
+                    }
+                }
+            }
+            Text("Type a timecode like 0:01:23:12, a time like 1:23:45 or 1:23.12 (frames after the period), or a time of day like 10:15 AM.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !problem.isEmpty {
+                Text(problem).font(.caption).foregroundStyle(.orange)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(label.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding()
+        .frame(width: 420)
+        .onAppear {
+            label = marker.label
+            timeText = TimeFormat.timecode(frame: marker.frame, nominalFPS: nominalFPS)
+        }
+    }
+
+    private func save() {
+        let name = label.trimmingCharacters(in: .whitespaces)
+        var frame = marker.frame
+        let typed = timeText.trimmingCharacters(in: .whitespaces)
+        if typed != TimeFormat.timecode(frame: marker.frame, nominalFPS: nominalFPS) {
+            guard let session, let parsed = TimeInput.frame(from: typed, session: session) else {
+                problem = "That time isn't valid. Try something like 0:01:23:12 or 1:23.12."
+                return
+            }
+            frame = parsed
+        }
+        onSave(name, frame)
+        dismiss()
     }
 }
 
@@ -320,6 +414,8 @@ private struct PresetEditor: View {
     let presets: [MarkerPreset]
     let onCreate: (String, String) -> Void
     let onDelete: (MarkerPreset) -> Void
+    let onExport: (() -> Void)?
+    let onImport: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var label = ""
     @State private var color = "blue"
@@ -350,6 +446,8 @@ private struct PresetEditor: View {
                     .disabled(label.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             HStack {
+                if let onExport { Button("Export…", action: onExport).help("Save these presets to a file (for a backup or another Recorder)") }
+                if let onImport { Button("Import…", action: onImport).help("Add presets from a file") }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -366,25 +464,33 @@ private struct PresetEditor: View {
     }
 }
 
-// MARK: - Keyboard
+// MARK: - Layout
 
-/// App-wide single-key shortcuts that don't fire while the user is typing in a text field.
-public final class KeyMonitor {
-    private var monitor: Any?
+/// A Form section whose contents can be collapsed by clicking its header. Remembers its state.
+public struct CollapsibleSection<Content: View>: View {
+    private let title: String
+    @AppStorage private var expanded: Bool
+    private let content: Content
 
-    /// `handler` gets the key's characters (lowercased) and key code; return true if handled.
-    public init(handler: @escaping (_ characters: String, _ keyCode: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool) {
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if NSApp.keyWindow?.firstResponder is NSText { return event }       // typing in a field
-            if NSApp.keyWindow?.attachedSheet != nil { return event }
-            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            if flags.contains(.command) || flags.contains(.control) { return event }
-            let characters = (event.charactersIgnoringModifiers ?? "").lowercased()
-            return handler(characters, event.keyCode, flags) ? nil : event
-        }
+    public init(_ title: String, key: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self._expanded = AppStorage(wrappedValue: true, "section.expanded.\(key)")
+        self.content = content()
     }
 
-    deinit {
-        if let monitor { NSEvent.removeMonitor(monitor) }
+    public var body: some View {
+        // The disclosure row sits inside the section's box, so a collapsed section keeps its box
+        // and title instead of turning into a faint header.
+        Section {
+            DisclosureGroup(isExpanded: $expanded) {
+                content
+            } label: {
+                Text(title)
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
+            }
+        }
     }
 }

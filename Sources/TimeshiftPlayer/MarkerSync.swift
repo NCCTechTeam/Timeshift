@@ -69,13 +69,16 @@ final class MarkerSync {
         kick()
     }
 
-    func rename(_ marker: Marker, to label: String) {
+    func edit(_ marker: Marker, label: String, frame: Int) {
         guard marker.authorID == MachineIdentity.id else { return }
         lock.withLock {
-            if let index = markers.firstIndex(where: { $0.id == marker.id }) { markers[index].label = label }
+            if let index = markers.firstIndex(where: { $0.id == marker.id }) {
+                markers[index].label = label
+                markers[index].frame = max(0, frame)
+            }
             pending.append(PendingChange(path: "api/markers/update",
                                          parameters: ["session": sessionID, "id": marker.id, "label": label,
-                                                      "authorID": MachineIdentity.id]))
+                                                      "frame": String(max(0, frame)), "authorID": MachineIdentity.id]))
         }
         kick()
     }

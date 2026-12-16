@@ -297,17 +297,45 @@ enum VideoModes {
         text.utf8.reduce(0) { ($0 << 8) | UInt32($1) }
     }
 
+    private static func text(_ code: UInt32) -> String {
+        String(bytes: [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: code >> $0) }, encoding: .ascii) ?? ""
+    }
+
+    /// The 1080 mode at the same frame rate as a 4K mode: Ultra HD → 1080p, DCI 4K → DCI 2K.
+    /// nil if `mode` isn't a 4K mode.
+    static func hdMode(for mode: UInt32) -> UInt32? {
+        let name = text(mode)
+        guard name.count == 4 else { return nil }
+        let rate = String(name.suffix(2))
+        if name.hasPrefix("4k") {
+            switch rate {
+            case "23": return code("23ps")
+            case "24": return code("24ps")
+            default: return code("Hp" + rate)
+            }
+        }
+        if name.hasPrefix("4d") { return code("2d" + rate) }
+        return nil
+    }
+
     /// The recording's own mode first, then the 1080p mode at the same frame rate
     /// (the ATEM Constellation's inputs convert HD up to Ultra HD).
     static func keyCandidates(for mode: UInt32) -> [NSNumber] {
-        let hdFor4K: [String: String] = [
-            "4k23": "23ps", "4k24": "24ps", "4k25": "Hp25", "4k29": "Hp29", "4k30": "Hp30",
-            "4k50": "Hp50", "4k59": "Hp59", "4k60": "Hp60",
-        ]
         var candidates = [NSNumber(value: mode)]
-        for (uhd, hd) in hdFor4K where code(uhd) == mode {
-            candidates.append(NSNumber(value: code(hd)))
-        }
+        if let hd = hdMode(for: mode) { candidates.append(NSNumber(value: hd)) }
         return candidates
+    }
+}
+
+extension SessionInfo {
+    /// How to output this recording's 1080 copy: same frame rate, 1080 lines, the matching 1080 mode
+    /// (3840×2160 → 1920×1080, 4096×2160 → 2048×1080). nil if there's no such mode.
+    func as1080Output() -> SessionInfo? {
+        guard height > 1080, let mode = VideoModes.hdMode(for: displayMode) else { return nil }
+        var copy = self
+        copy.width = (width * 1080 / height) & ~1
+        copy.height = 1080
+        copy.displayMode = mode
+        return copy
     }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Per-channel meters with monitor mute buttons, a monitor on/off button, volume and mono.
+/// Per-channel meters (with held peak dBFS above each) and monitor mute buttons, a monitor on/off button, volume and mono.
 /// Muting only affects what you hear on this Mac.
 public struct MonitorBar: View {
     let levels: [Float]
@@ -36,7 +36,7 @@ public struct MonitorBar: View {
             .toggleStyle(.button)
             .help("Play the audio on this Mac's sound output. \(note)")
 
-            HStack(spacing: 6) {
+            HStack(spacing: 2) {
                 ForEach(0..<levels.count, id: \.self) { channel in
                     ChannelStrip(channel: channel, level: levels[channel],
                                  muted: (channel < muted.count && muted[channel]) || !enabled) {
@@ -72,29 +72,81 @@ private struct ChannelStrip: View {
     let muted: Bool
     let action: () -> Void
 
+    /// Highest peak seen recently, held for a couple of seconds.
+    @State private var heldPeak: Float = -90
+    @State private var heldAt = Date.distantPast
+    private static let holdSeconds: TimeInterval = 2
+
     var body: some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                GeometryReader { geometry in
-                    let fraction = CGFloat(max(0, min(1, (level + 60) / 60)))
-                    ZStack(alignment: .bottom) {
-                        RoundedRectangle(cornerRadius: 2).fill(Color.gray.opacity(0.25))
-                        RoundedRectangle(cornerRadius: 2)
-                            .fill(level > -6 ? Color.red : (level > -18 ? Color.yellow : Color.green))
-                            .opacity(muted ? 0.35 : 1)
-                            .frame(height: geometry.size.height * fraction)
+        VStack(spacing: 3) {
+            Text(PeakText.format(heldPeak))
+                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                .foregroundStyle(PeakText.color(heldPeak))
+                .frame(width: 32, height: 12)
+                .contentShape(Rectangle())
+                .onTapGesture { heldPeak = level; heldAt = Date() }
+                .help("Peak level in dBFS, held for \(Int(Self.holdSeconds)) seconds. Click to reset.")
+
+            Button(action: action) {
+                VStack(spacing: 3) {
+                    GeometryReader { geometry in
+                        let fraction = Self.fraction(level)
+                        let peakFraction = Self.fraction(heldPeak)
+                        ZStack(alignment: .bottom) {
+                            RoundedRectangle(cornerRadius: 2).fill(Color.gray.opacity(0.25))
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(Self.color(level))
+                                .opacity(muted ? 0.35 : 1)
+                                .frame(height: geometry.size.height * fraction)
+                            if heldPeak > -60 {
+                                Rectangle()
+                                    .fill(Self.color(heldPeak))
+                                    .frame(height: 2)
+                                    .offset(y: -(geometry.size.height * peakFraction - 1))
+                            }
+                        }
                     }
+                    .frame(width: 14, height: 44)
+                    Text("\(channel + 1)")
+                        .font(.caption2.monospacedDigit().bold())
+                        .frame(width: 22, height: 16)
+                        .background(muted ? Color.gray.opacity(0.3) : Color.accentColor,
+                                    in: RoundedRectangle(cornerRadius: 3))
+                        .foregroundStyle(muted ? Color.secondary : Color.white)
                 }
-                .frame(width: 14, height: 44)
-                Text("\(channel + 1)")
-                    .font(.caption2.monospacedDigit().bold())
-                    .frame(width: 22, height: 16)
-                    .background(muted ? Color.gray.opacity(0.3) : Color.accentColor,
-                                in: RoundedRectangle(cornerRadius: 3))
-                    .foregroundStyle(muted ? Color.secondary : Color.white)
+            }
+            .buttonStyle(.plain)
+        }
+        .onChange(of: level) { newLevel in
+            let now = Date()
+            if newLevel >= heldPeak || now.timeIntervalSince(heldAt) > Self.holdSeconds {
+                heldPeak = newLevel
+                heldAt = now
             }
         }
-        .buttonStyle(.plain)
+    }
+
+    private static func fraction(_ level: Float) -> CGFloat {
+        CGFloat(max(0, min(1, (level + 60) / 60)))
+    }
+
+    private static func color(_ level: Float) -> Color {
+        level > -6 ? .red : (level > -18 ? .yellow : .green)
+    }
+}
+
+/// How a held peak is shown above each meter.
+enum PeakText {
+    static func format(_ level: Float) -> String {
+        if level <= -89.5 { return "-inf" }
+        if level >= -0.05 { return "0.0" }
+        return String(format: "%.1f", level)
+    }
+
+    static func color(_ level: Float) -> Color {
+        if level >= -0.1 { return .red }        // at or near full scale: likely clipping
+        if level > -6 { return .orange }
+        return .secondary
     }
 }
 

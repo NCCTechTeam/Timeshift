@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import UniformTypeIdentifiers
 import CoreMedia
 import CoreVideo
 import DeckLinkBridge
@@ -11,14 +12,28 @@ private final class ActiveRecording {
     let encoder: HEVCEncoder
     let segmenter: Segmenter
     let framesPerSegment: Int
+    let audioChannels: Int
+    let audioBytesPerSample: Int
+    /// The smaller 1080 copy (nil if it's off, or the input isn't bigger than 1080).
+    let small: SmallCopy?
     var nextFrameIndex = 0
     var droppedFrames = 0
 
-    init(sessionID: String, encoder: HEVCEncoder, segmenter: Segmenter, framesPerSegment: Int) {
+    struct SmallCopy {
+        let downscaler: Downscaler
+        let encoder: HEVCEncoder
+        let segmenter: Segmenter
+    }
+
+    init(sessionID: String, encoder: HEVCEncoder, segmenter: Segmenter, small: SmallCopy?, framesPerSegment: Int,
+         audioChannels: Int, audioBytesPerSample: Int) {
         self.sessionID = sessionID
         self.encoder = encoder
         self.segmenter = segmenter
+        self.small = small
         self.framesPerSegment = framesPerSegment
+        self.audioChannels = audioChannels
+        self.audioBytesPerSample = audioBytesPerSample
     }
 }
 
@@ -42,14 +57,59 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     @Published var statusMessage = ""
     @Published var serverStatus = "Starting network sharing…"
     @Published var connectedPlayers = 0
+    @Published var networkClients: [NetworkClient] = []
     @Published var freeSpaceText = ""
     @Published var sessions: [SessionInfo] = []
     @Published var markers: [Marker] = []
-    @Published var presets: [MarkerPreset] = []
+    @Published var presets: [MarkerPreset] = [] {
+        didSet { shortcuts.setPresets(presets) }
+    }
+    /// Bumped by the "export latest recording" shortcut; the window asks to confirm and exports.
+    @Published var exportLatestRequest = 0
+    let shortcuts = ShortcutStore(storageKey: "shortcuts", actions: RecorderEngine.shortcutActions)
+
+    static let shortcutActions: [ShortcutStore.Action] = [
+        .init("addMarker", "Add marker (while recording)", section: "Markers", default: KeyCombo(46, "M", shift: true)),
+        .init("monitor", "Audio monitor on / off (hold and press 1–8 to mute a channel)", section: "Audio monitor",
+              default: KeyCombo(46, "M")),
+        .init("exportLatest", "Export the latest recording", section: "Recordings", default: KeyCombo(14, "E", shift: true)),
+    ]
     @Published var markerSession: SessionInfo?
     @Published var preset: EncodingPreset = EncodingPreset(rawValue: UserDefaults.standard.string(forKey: "encodingPreset") ?? "") ?? .qualityHigh {
         didSet { UserDefaults.standard.set(preset.rawValue, forKey: "encodingPreset") }
     }
+    /// SDI channels to record, starting from channel 1: 2, 4 or 8.
+    @Published var audioChannelCount: Int = RecorderEngine.savedChoice("audioChannelCount", allowed: [2, 4, 8], default: 8) {
+        didSet { UserDefaults.standard.set(audioChannelCount, forKey: "audioChannelCount") }
+    }
+    /// 16 or 24.
+    @Published var audioBitDepth: Int = RecorderEngine.savedChoice("audioBitDepth", allowed: [16, 24], default: 24) {
+        didSet { UserDefaults.standard.set(audioBitDepth, forKey: "audioBitDepth") }
+    }
+    /// Also record a 1080 copy of 4K input, for Players that download the smaller size.
+    @Published var record1080Copy: Bool = UserDefaults.standard.object(forKey: "record1080Copy") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(record1080Copy, forKey: "record1080Copy") }
+    }
+    /// Data-rate ceiling for the 1080 copy: a third of the 4K ceiling, at least 8 Mbps.
+    var smallCopyCeiling: Int { max(8_000_000, preset.ceilingBitrate / 3) }
+    /// After each recording stops, keep only what's between two markers (deleting the rest).
+    @Published var autoTrimEnabled = UserDefaults.standard.bool(forKey: "autoTrimEnabled") {
+        didSet { UserDefaults.standard.set(autoTrimEnabled, forKey: "autoTrimEnabled") }
+    }
+    @Published var autoTrimStartLabel = UserDefaults.standard.string(forKey: "autoTrimStartLabel") ?? "Sermon start" {
+        didSet { UserDefaults.standard.set(autoTrimStartLabel, forKey: "autoTrimStartLabel") }
+    }
+    @Published var autoTrimEndLabel = UserDefaults.standard.string(forKey: "autoTrimEndLabel") ?? "Sermon end" {
+        didSet { UserDefaults.standard.set(autoTrimEndLabel, forKey: "autoTrimEndLabel") }
+    }
+    /// Data rate of the recorded audio, in bits per second.
+    var audioBitrate: Int { Timeshift.audioSampleRate * audioBitDepth * audioChannelCount }
+
+    private static func savedChoice(_ key: String, allowed: [Int], default fallback: Int) -> Int {
+        let saved = UserDefaults.standard.object(forKey: key) as? Int
+        return saved.flatMap { allowed.contains($0) ? $0 : nil } ?? fallback
+    }
+
     @Published var encoderMode = ""
     @Published var averageBitrateText = ""
     @Published private(set) var recordingRoot: URL
@@ -97,6 +157,8 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     private let recordingLock = NSLock()
     private var active: ActiveRecording?
     private var currentFormat: DLVideoFormat?
+    /// Height of the current input (0 with no input), for the free-space estimate.
+    private var formatHeight: Int { recordingLock.withLock { currentFormat?.height ?? 0 } }
     private var lastTimecode: String?
     private var uiTimer: Timer?
     private var recordingStartedAt: Date?
@@ -110,7 +172,7 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     private var framesWritten = 0
     private var recordingFPS = 30.0
     private var recordingEncoderMode = ""
-    private var keyMonitor: KeyMonitor?
+    private var shortcutMonitor: ShortcutMonitor?
     private var freeBytes: Int64?
     private var lastFreeSpaceCheck = Date.distantPast
     private var checkingFreeSpace = false
@@ -133,18 +195,10 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         refreshDevices()
         startServer()
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
-        keyMonitor = KeyMonitor { [weak self] characters, _, _ in
-            guard let self, self.isRecording else { return false }
-            if characters == "m" {
-                self.addMarker(label: "Marker", color: "blue")
-                return true
-            }
-            if let number = Int(characters), number >= 1, number <= self.presets.count {
-                self.addMarker(preset: self.presets[number - 1])
-                return true
-            }
-            return false
-        }
+        shortcuts.setPresets(presets)
+        shortcutMonitor = ShortcutMonitor(store: shortcuts, chordAction: "monitor",
+                                          perform: { [weak self] in self?.performShortcut($0) ?? false },
+                                          onChord: { [weak self] channel in self?.toggleMonitorChannel(channel - 1) })
     }
 
     // MARK: Devices & capture
@@ -205,26 +259,16 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
 
     func captureDidReceiveFrame(_ pixelBuffer: CVPixelBuffer, hasSignal: Bool, timecode: String?,
                                 audio: UnsafePointer<Int32>?, audioSampleFrames: Int, audioChannels: Int) {
-        // Keep SDI channels 1-8 as packed 24-bit little-endian. DeckLink delivers 24-bit audio
-        // left-justified in 32-bit words, so the low byte is always zero and is dropped.
-        let stored = Timeshift.storedAudioChannels
+        // Meters always show SDI channels 1-8, whatever the recording keeps.
+        let metered = Timeshift.storedAudioChannels
         let sampleFrames = audio == nil ? 0 : audioSampleFrames
-        var audioData = Data(count: sampleFrames * stored * 3)
-        var peaks = [Int32](repeating: 0, count: stored)
+        var peaks = [Int32](repeating: 0, count: metered)
         if let audio, sampleFrames > 0 {
-            audioData.withUnsafeMutableBytes { raw in
-                let destination = raw.bindMemory(to: UInt8.self)
-                for i in 0..<sampleFrames {
-                    for c in 0..<stored {
-                        let sample = c < audioChannels ? audio[i * audioChannels + c] : 0
-                        let bits = UInt32(bitPattern: sample)
-                        let offset = (i * stored + c) * 3
-                        destination[offset] = UInt8(truncatingIfNeeded: bits >> 8)
-                        destination[offset + 1] = UInt8(truncatingIfNeeded: bits >> 16)
-                        destination[offset + 2] = UInt8(truncatingIfNeeded: bits >> 24)
-                        let magnitude = sample == Int32.min ? Int32.max : abs(sample)
-                        if magnitude > peaks[c] { peaks[c] = magnitude }
-                    }
+            for i in 0..<sampleFrames {
+                for c in 0..<min(metered, audioChannels) {
+                    let sample = audio[i * audioChannels + c]
+                    let magnitude = sample == Int32.min ? Int32.max : abs(sample)
+                    if magnitude > peaks[c] { peaks[c] = magnitude }
                 }
             }
         }
@@ -234,7 +278,7 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         }
 
         meterLock.lock()
-        for c in 0..<stored where peaks[c] > peakLevels[c] { peakLevels[c] = peaks[c] }
+        for c in 0..<metered where peaks[c] > peakLevels[c] { peakLevels[c] = peaks[c] }
         signalPresent = hasSignal
         lastTimecode = timecode
         meterLock.unlock()
@@ -245,10 +289,28 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
                 // The encoder can't keep up; drop rather than stall the capture card.
                 active.droppedFrames += 1
             } else {
+                let audioData = Self.packAudio(audio, sampleFrames: sampleFrames, sourceChannels: audioChannels,
+                                               channels: active.audioChannels, bytesPerSample: active.audioBytesPerSample)
                 let frame = CapturedFrame(frameIndex: active.nextFrameIndex, audio: audioData,
-                                          audioSampleFrames: sampleFrames)
+                                          audioSampleFrames: audioData.isEmpty ? 0 : sampleFrames)
                 let forceKey = active.nextFrameIndex % active.framesPerSegment == 0
                 active.nextFrameIndex += 1
+                if let small = active.small {
+                    Downscaler.tagRec709IfUntagged(pixelBuffer)
+                    // The 1080 copy drops frames on its own if it falls behind; the 4K copy is unaffected.
+                    if small.downscaler.framesPending < 8 && small.encoder.framesInFlight < 45 {
+                        small.downscaler.scale(pixelBuffer) { scaled in
+                            if let scaled {
+                                small.encoder.encode(scaled, frame: frame, forceKeyFrame: forceKey)
+                            } else {
+                                small.segmenter.append(video: nil, frame: frame)
+                            }
+                        }
+                    } else {
+                        // Skip the picture but keep the audio, so the copy's sound has no gap.
+                        small.segmenter.append(video: nil, frame: frame)
+                    }
+                }
                 active.encoder.encode(pixelBuffer, frame: frame, forceKeyFrame: forceKey)
             }
         }
@@ -256,6 +318,34 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
 
         frameCounter += 1
         if frameCounter % 2 == 0 { preview.submit(pixelBuffer) }
+    }
+
+    /// Packs the first `channels` SDI channels as little-endian 16- or 24-bit PCM. DeckLink delivers
+    /// 24-bit audio left-justified in 32-bit words, so the low bytes are dropped.
+    private static func packAudio(_ audio: UnsafePointer<Int32>?, sampleFrames: Int, sourceChannels: Int,
+                                  channels: Int, bytesPerSample: Int) -> Data {
+        guard let audio, sampleFrames > 0, sourceChannels > 0 else { return Data() }
+        var data = Data(count: sampleFrames * channels * bytesPerSample)
+        data.withUnsafeMutableBytes { raw in
+            let destination = raw.bindMemory(to: UInt8.self)
+            var offset = 0
+            for i in 0..<sampleFrames {
+                for c in 0..<channels {
+                    let sample = c < sourceChannels ? audio[i * sourceChannels + c] : 0
+                    let bits = UInt32(bitPattern: sample)
+                    if bytesPerSample == 3 {
+                        destination[offset] = UInt8(truncatingIfNeeded: bits >> 8)
+                        destination[offset + 1] = UInt8(truncatingIfNeeded: bits >> 16)
+                        destination[offset + 2] = UInt8(truncatingIfNeeded: bits >> 24)
+                    } else {
+                        destination[offset] = UInt8(truncatingIfNeeded: bits >> 16)
+                        destination[offset + 1] = UInt8(truncatingIfNeeded: bits >> 24)
+                    }
+                    offset += bytesPerSample
+                }
+            }
+        }
+        return data
     }
 
     // MARK: Recording
@@ -279,6 +369,9 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         let fps = Double(format.timeScale) / Double(format.frameDuration)
         let framesPerSegment = max(1, Int(fps.rounded())) * Timeshift.segmentSeconds
         let bitrate = preset.ceilingBitrate
+        let channels = audioChannelCount
+        let bitDepth = audioBitDepth
+        let wantsSmallCopy = record1080Copy && format.height > 1080
 
         meterLock.lock()
         let startTimecode = lastTimecode
@@ -287,15 +380,19 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         let info = SessionInfo(id: id, name: name.isEmpty ? nil : name, startedAt: now, formatName: format.name, displayMode: format.displayMode,
                                width: format.width, height: format.height,
                                frameDuration: format.frameDuration, timeScale: format.timeScale,
-                               audioChannels: Timeshift.storedAudioChannels, framesPerSegment: framesPerSegment,
-                               videoBitrate: bitrate, isRecording: true, startTimecode: startTimecode)
+                               audioChannels: channels, framesPerSegment: framesPerSegment,
+                               videoBitrate: bitrate, isRecording: true, startTimecode: startTimecode,
+                               audioBitsPerSample: bitDepth,
+                               renditions: wantsSmallCopy ? [Timeshift.hd1080Rendition] : nil)
+        var smallCopyProblem: String?
         do {
             try store.create(info)
             let encoder = try HEVCEncoder(width: format.width, height: format.height,
                                           frameDuration: format.frameDuration, timeScale: format.timeScale,
                                           preset: preset)
             let segmenter = try Segmenter(folder: store.folder(for: id), framesPerSegment: framesPerSegment,
-                                          frameDuration: format.frameDuration, timeScale: format.timeScale)
+                                          frameDuration: format.frameDuration, timeScale: format.timeScale,
+                                          audioChannels: channels, audioBitsPerSample: bitDepth)
             segmenter.onSegmentFinished = { [weak self] segment in
                 guard let self else { return }
                 self.store.addSegment(id, segment)
@@ -311,10 +408,25 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
             encoder.onEncoded = { sampleBuffer, frame in
                 segmenter.append(video: sampleBuffer, frame: frame)
             }
+            var small: ActiveRecording.SmallCopy?
+            if wantsSmallCopy {
+                do {
+                    small = try makeSmallCopy(id: id, format: format, framesPerSegment: framesPerSegment,
+                                              channels: channels, bitDepth: bitDepth)
+                } catch {
+                    smallCopyProblem = "Recording 4K only: couldn't start the 1080 copy (\(error.localizedDescription))."
+                }
+                if small == nil {
+                    store.update(id) { $0.renditions = nil }
+                    smallCopyProblem = smallCopyProblem ?? "Recording 4K only: couldn't start the 1080 copy."
+                }
+            }
             recordingEncoderMode = encoder.modeDescription
+                + (small.map { "  ·  1080 copy: \($0.encoder.modeDescription)" } ?? "")
             recordingLock.lock()
-            active = ActiveRecording(sessionID: id, encoder: encoder, segmenter: segmenter,
-                                     framesPerSegment: framesPerSegment)
+            active = ActiveRecording(sessionID: id, encoder: encoder, segmenter: segmenter, small: small,
+                                     framesPerSegment: framesPerSegment,
+                                     audioChannels: channels, audioBytesPerSample: bitDepth / 8)
             recordingLock.unlock()
         } catch {
             statusMessage = error.localizedDescription
@@ -332,10 +444,37 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         recordingStartedAt = now
         recordingID = id
         isRecording = true
+        addRecordingMarker("Recording started", sessionID: id, frame: 0)
         segmentsWritten = 0
         droppedFrames = 0
-        statusMessage = ""
+        statusMessage = smallCopyProblem ?? ""
         sessions = store.allSessions()
+    }
+
+    /// Sets up the downscaler, encoder and segment writer for the 1080 copy (in the "1080" subfolder).
+    private func makeSmallCopy(id: String, format: DLVideoFormat, framesPerSegment: Int,
+                               channels: Int, bitDepth: Int) throws -> ActiveRecording.SmallCopy? {
+        guard let downscaler = Downscaler(sourceWidth: format.width, sourceHeight: format.height) else { return nil }
+        let folder = store.folder(for: id, rendition: Timeshift.hd1080Rendition)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let encoder = try HEVCEncoder(width: downscaler.width, height: downscaler.height,
+                                      frameDuration: format.frameDuration, timeScale: format.timeScale,
+                                      preset: preset, ceilingBitrate: smallCopyCeiling)
+        let segmenter = try Segmenter(folder: folder, framesPerSegment: framesPerSegment,
+                                      frameDuration: format.frameDuration, timeScale: format.timeScale,
+                                      audioChannels: channels, audioBitsPerSample: bitDepth)
+        segmenter.onSegmentFinished = { [weak self] segment in
+            guard let self else { return }
+            self.store.addSegment(id, segment, rendition: Timeshift.hd1080Rendition)
+            self.statsLock.withLock { self.bytesWritten += segment.byteCount }
+        }
+        segmenter.onError = { [weak self] message in
+            DispatchQueue.main.async { self?.statusMessage = "1080 copy: \(message)" }
+        }
+        encoder.onEncoded = { sampleBuffer, frame in
+            segmenter.append(video: sampleBuffer, frame: frame)
+        }
+        return ActiveRecording.SmallCopy(downscaler: downscaler, encoder: encoder, segmenter: segmenter)
     }
 
     func stopRecording() {
@@ -354,7 +493,18 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         // Normal path: flush the encoder and write the last segment.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             finished.encoder.finish()
-            finished.segmenter.finish {
+            if let small = finished.small {
+                small.downscaler.drain()
+                small.encoder.finish()
+            }
+            let group = DispatchGroup()
+            group.enter()
+            finished.segmenter.finish { group.leave() }
+            if let small = finished.small {
+                group.enter()
+                small.segmenter.finish { group.leave() }
+            }
+            group.notify(queue: .main) {
                 guard let self, !closed else { return }
                 closed = true
                 self.closeSession(id, recordedFrames: frames, message: nil)
@@ -378,21 +528,82 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
             $0.endedAt = Date()
             $0.recordedFrames = recordedFrames
         }
+        addRecordingMarker("Recording ended", sessionID: id, frame: max(0, recordedFrames - 1))
         isStopping = false
         recordingID = nil
         activity.end()
         sessions = store.allSessions()
         if let message { statusMessage = message }
+        if autoTrimEnabled { autoTrim(id) }
+    }
+
+    // MARK: Trimming
+
+    /// The first marker named `label` (ignoring case) at or after `frame`.
+    func marker(named label: String, in id: String, atOrAfter frame: Int = 0) -> Marker? {
+        let name = label.trimmingCharacters(in: .whitespaces)
+        return store.markers(id).filter { $0.frame >= frame && $0.label.caseInsensitiveCompare(name) == .orderedSame }
+            .min { $0.frame < $1.frame }
+    }
+
+    /// Keeps `startFrame..<endFrame` of a finished recording and deletes the rest. Returns a message for the UI.
+    @discardableResult
+    func trim(_ id: String, startFrame: Int, endFrame: Int) -> String {
+        let title = store.session(id)?.displayTitle ?? id
+        do {
+            let result = try store.trim(id, startFrame: startFrame, endFrame: endFrame)
+            let kept = store.session(id).map { TimeFormat.duration(Double(result.keptFrames) / $0.fps) } ?? ""
+            sessions = store.allSessions()
+            refreshMarkers()
+            statusMessage = "Trimmed \(title): kept \(kept), freed \(TimeFormat.bytes(result.freedBytes))."
+        } catch {
+            statusMessage = "Couldn't trim \(title): \(error.localizedDescription)"
+        }
+        return statusMessage
+    }
+
+    /// The automatic trim after a recording stops. Skipped (nothing deleted) unless both markers exist in order.
+    private func autoTrim(_ id: String) {
+        let startLabel = autoTrimStartLabel, endLabel = autoTrimEndLabel
+        guard let start = marker(named: startLabel, in: id) else {
+            statusMessage = "Automatic trim skipped: this recording has no “\(startLabel)” marker. Nothing was deleted."
+            return
+        }
+        guard let end = marker(named: endLabel, in: id, atOrAfter: start.frame + 1) else {
+            statusMessage = "Automatic trim skipped: no “\(endLabel)” marker after “\(startLabel)”. Nothing was deleted."
+            return
+        }
+        trim(id, startFrame: start.frame, endFrame: end.frame + 1)
     }
 
     /// Deletes half-written segment files (they're never shared or played).
     private func discardUnfinishedSegments(_ id: String) {
-        let folder = store.folder(for: id)
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
-        for file in files where file.lastPathComponent.hasSuffix(".writing.mov") {
-            try? fm.removeItem(at: file)
+        for folder in [store.folder(for: id), store.folder(for: id, rendition: Timeshift.hd1080Rendition)] {
+            guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { continue }
+            for file in files where file.lastPathComponent.hasSuffix(".writing.mov") {
+                try? fm.removeItem(at: file)
+            }
         }
+    }
+
+    /// Runs a keyboard shortcut (see Settings → Shortcuts). Returns false if it didn't apply.
+    private func performShortcut(_ id: String) -> Bool {
+        switch id {
+        case "monitor":
+            monitorEnabled.toggle()
+        case "exportLatest":
+            exportLatestRequest += 1
+        case "addMarker":
+            guard isRecording else { return false }
+            addMarker(label: "Marker", color: "blue")
+        default:
+            // Preset markers, while recording.
+            guard isRecording, id.hasPrefix("preset."),
+                  let preset = presets.first(where: { "preset.\($0.id)" == id }) else { return false }
+            addMarker(preset: preset)
+        }
+        return true
     }
 
     // MARK: Markers
@@ -410,14 +621,27 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
 
     func addMarker(preset: MarkerPreset) { addMarker(label: preset.label, color: preset.color) }
 
+    /// The automatic dark gray markers at the first and last frame of every recording.
+    private func addRecordingMarker(_ label: String, sessionID: String, frame: Int) {
+        store.addMarker(sessionID: sessionID, label: label, color: "gray", frame: frame, author: authorName,
+                        authorID: MachineIdentity.id)
+        refreshMarkers()
+    }
+
     /// The Recorder can rename its own markers and those added from Companion.
     func canRename(_ marker: Marker) -> Bool {
         marker.authorID == nil || marker.authorID == MachineIdentity.id
     }
 
-    func renameMarker(_ marker: Marker, to label: String) {
+    /// The live point of the recording in progress (for "Use live point" when editing a marker).
+    func liveFrame() -> Int? {
+        recordingLock.lock(); defer { recordingLock.unlock() }
+        return active?.nextFrameIndex
+    }
+
+    func editMarker(_ marker: Marker, label: String, frame: Int) {
         guard let id = markerSession?.id, canRename(marker) else { return }
-        store.updateMarker(sessionID: id, id: marker.id, label: label, color: nil, frame: nil)
+        store.updateMarker(sessionID: id, id: marker.id, label: label, color: nil, frame: frame)
         refreshMarkers()
     }
 
@@ -435,6 +659,42 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     func deletePreset(_ preset: MarkerPreset) {
         store.deletePreset(id: preset.id)
         refreshMarkers()
+    }
+
+    /// Saves the marker presets to a file (backup, or to move them to another Recorder).
+    func exportPresets() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "Timeshift Marker Presets.json"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = try? Timeshift.jsonEncoder.encode(store.allPresets()) else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+            statusMessage = "Saved \(store.allPresets().count) marker presets to \(url.lastPathComponent)."
+        } catch {
+            statusMessage = "Couldn't save the presets: \(error.localizedDescription)"
+        }
+    }
+
+    /// Adds presets from a file. Presets with a name that already exists are skipped.
+    func importPresets() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url),
+              let imported = try? Timeshift.jsonDecoder.decode([MarkerPreset].self, from: data) else {
+            statusMessage = "That file doesn't contain Timeshift marker presets."
+            return
+        }
+        let existing = Set(store.allPresets().map { $0.label.lowercased() })
+        var added = 0
+        for preset in imported where !existing.contains(preset.label.lowercased()) {
+            store.addPreset(label: preset.label, color: preset.color)
+            added += 1
+        }
+        refreshMarkers()
+        statusMessage = "Imported \(added) marker preset(s)" + (added < imported.count ? " (skipped ones you already have)." : ".")
     }
 
     /// Shows the markers of the recording in progress (or the newest recording).
@@ -508,7 +768,14 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         server?.stop()
         let store = self.store
         let name = Host.current().localizedName ?? "Timeshift Recorder"
-        let server = HTTPServer(serviceName: name) { request in store.handle(request) }
+        let server = HTTPServer(serviceName: name) { [weak self] request in
+            // Read-only status for Companion button feedback.
+            if request.pathComponents == ["api", "status"] {
+                let status: ControlStatus? = DispatchQueue.main.sync { self?.controlStatus() }
+                return status.map { HTTPResponse.encode($0) } ?? .error(503, "Not available")
+            }
+            return store.handle(request)
+        }
         server.onStatusChange = { [weak self] status in
             DispatchQueue.main.async { self?.serverStatus = status }
         }
@@ -518,6 +785,37 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         } catch {
             serverStatus = "Network sharing failed: \(error.localizedDescription)"
         }
+    }
+
+    /// What GET /api/status returns.
+    struct ControlStatus: Encodable {
+        let app = "Timeshift Recorder"
+        let version: String
+        let recording: Bool
+        let stopping: Bool
+        let name: String?
+        let elapsed: String
+        let elapsedSeconds: Int
+        let hasSignal: Bool
+        let input: String
+        let droppedFrames: Int
+        let segments: Int
+        let currentSize: String
+        let freeSpace: String
+        let playersConnected: Int
+    }
+
+    func controlStatus() -> ControlStatus {
+        let elapsed = isRecording ? recordingStartedAt.map { Date().timeIntervalSince($0) } ?? 0 : 0
+        let name = RecordingName.sanitized(recordingName)
+        return ControlStatus(version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+                             recording: isRecording, stopping: isStopping,
+                             name: name.isEmpty ? nil : name,
+                             elapsed: isRecording ? TimeFormat.duration(elapsed) : "0:00:00",
+                             elapsedSeconds: Int(elapsed),
+                             hasSignal: hasSignal, input: formatText, droppedFrames: droppedFrames,
+                             segments: segmentsWritten, currentSize: currentSizeText, freeSpace: freeSpaceText,
+                             playersConnected: networkClients.count)
     }
 
     // MARK: Periodic UI update
@@ -537,6 +835,7 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         hasSignal = signal && capture != nil
         timecode = tc ?? "--:--:--:--"
         connectedPlayers = server?.activeConnections ?? 0
+        networkClients = server?.recentClients() ?? []
 
         if isRecording, let started = recordingStartedAt {
             elapsedText = TimeFormat.duration(Date().timeIntervalSince(started))
@@ -553,7 +852,8 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         if let free = freeBytes {
             // Use the measured rate while recording; otherwise assume the worst case (the ceiling).
             let (bytes, frames, fps) = statsLock.withLock { (bytesWritten, framesWritten, recordingFPS) }
-            var bytesPerSecond = Double(preset.ceilingBitrate + 48_000 * 24 * Timeshift.storedAudioChannels) / 8
+            let smallCopyRate = record1080Copy && hasSignal && formatHeight > 1080 ? smallCopyCeiling + audioBitrate : 0
+            var bytesPerSecond = Double(preset.ceilingBitrate + audioBitrate + smallCopyRate) / 8
             var qualifier = "at least"
             if isRecording, frames > 0 {
                 bytesPerSecond = Double(bytes) / (Double(frames) / fps)

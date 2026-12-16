@@ -7,3 +7,7 @@ DerivedData/
 
 # macOS
 .DS_Store
+
+# Release files (attached to GitHub Releases instead)
+*.zip
+*.tgz

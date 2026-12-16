@@ -5,7 +5,7 @@ import CoreMedia
 /// Everything that belongs to one captured frame, carried through the encoder.
 final class CapturedFrame {
     let frameIndex: Int
-    let audio: Data            // interleaved packed 24-bit little-endian, Timeshift.storedAudioChannels wide
+    let audio: Data            // interleaved packed little-endian PCM in the recording's channel count and bit depth
     let audioSampleFrames: Int
 
     init(frameIndex: Int, audio: Data, audioSampleFrames: Int) {
@@ -28,7 +28,7 @@ enum EncoderError: LocalizedError {
 
 /// Recording quality settings offered in the UI.
 enum EncodingPreset: String, CaseIterable, Identifiable {
-    case qualityStandard, qualityHigh, qualityVeryHigh, fixed40, fixed60
+    case qualityCompact, qualityLow, qualityStandard, qualityHigh, qualityVeryHigh, fixed40, fixed60
 
     enum Mode { case quality(Double), bitrate(Int) }
 
@@ -36,16 +36,20 @@ enum EncodingPreset: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .qualityStandard: return "Quality-based: Standard"
-        case .qualityHigh: return "Quality-based: High (recommended)"
-        case .qualityVeryHigh: return "Quality-based: Very high"
-        case .fixed40: return "Fixed 40 Mbps"
-        case .fixed60: return "Fixed 60 Mbps"
+        case .qualityCompact: return "Compact (quality-based, up to 20 Mbps)"
+        case .qualityLow: return "Low (quality-based, up to 30 Mbps)"
+        case .qualityStandard: return "Standard (quality-based, up to 50 Mbps)"
+        case .qualityHigh: return "High (quality-based, up to 70 Mbps) – recommended"
+        case .qualityVeryHigh: return "Very high (quality-based, up to 90 Mbps)"
+        case .fixed40: return "Fixed 40 Mbps (peaks up to 60 Mbps)"
+        case .fixed60: return "Fixed 60 Mbps (peaks up to 90 Mbps)"
         }
     }
 
     var mode: Mode {
         switch self {
+        case .qualityCompact: return .quality(0.35)
+        case .qualityLow: return .quality(0.45)
         case .qualityStandard: return .quality(0.55)
         case .qualityHigh: return .quality(0.65)
         case .qualityVeryHigh: return .quality(0.75)
@@ -57,6 +61,8 @@ enum EncodingPreset: String, CaseIterable, Identifiable {
     /// Hard limit on the video data rate.
     var ceilingBitrate: Int {
         switch self {
+        case .qualityCompact: return 20_000_000
+        case .qualityLow: return 30_000_000
         case .qualityStandard: return 50_000_000
         case .qualityHigh: return 70_000_000
         case .qualityVeryHigh: return 90_000_000
@@ -74,14 +80,16 @@ enum EncodingPreset: String, CaseIterable, Identifiable {
     }
 }
 
-/// Hardware HEVC Main10 encoder (no B-frames, keyframe every second).
+/// Hardware HEVC Main10 encoder: B-frames on, closed GOPs, a keyframe every 2 seconds
+/// (plus one forced at the start of every segment so each segment plays on its own).
 final class HEVCEncoder {
     private var session: VTCompressionSession?
     private let frameDuration: CMTime
     private let inFlightLock = NSLock()
     private var inFlightCount = 0
 
-    /// Called (on a VideoToolbox thread, in order) for every frame. sampleBuffer is nil if encoding failed.
+    /// Called on a VideoToolbox thread for every frame, in decode order (with B-frames that isn't
+    /// capture order). sampleBuffer is nil if encoding failed.
     var onEncoded: ((CMSampleBuffer?, CapturedFrame) -> Void)?
 
     var framesInFlight: Int {
@@ -92,7 +100,9 @@ final class HEVCEncoder {
     /// Describes how the encoder is actually running (shown in the UI).
     private(set) var modeDescription = ""
 
-    init(width: Int, height: Int, frameDuration: Int64, timeScale: Int64, preset: EncodingPreset) throws {
+    /// `ceilingBitrate` overrides the preset's ceiling (used for the smaller 1080 copy).
+    init(width: Int, height: Int, frameDuration: Int64, timeScale: Int64, preset: EncodingPreset,
+         ceilingBitrate: Int? = nil) throws {
         self.frameDuration = CMTime(value: frameDuration, timescale: CMTimeScale(timeScale))
         let specification: [CFString: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
@@ -112,13 +122,15 @@ final class HEVCEncoder {
         session = created
 
         let fps = Double(timeScale) / Double(frameDuration)
-        let keyInterval = max(1, Int(fps.rounded()))
+        let keyInterval = max(1, Int(fps.rounded())) * 2
         let properties: [CFString: Any] = [
             kVTCompressionPropertyKey_RealTime: true,
             kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_HEVC_Main10_AutoLevel,
-            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            // B-frames, but every keyframe starts a closed group so segments never depend on each other.
+            kVTCompressionPropertyKey_AllowFrameReordering: true,
+            kVTCompressionPropertyKey_AllowOpenGOP: false,
             kVTCompressionPropertyKey_MaxKeyFrameInterval: keyInterval,
-            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 1.0,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2.0,
             kVTCompressionPropertyKey_ExpectedFrameRate: fps,
             kVTCompressionPropertyKey_ColorPrimaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
             kVTCompressionPropertyKey_TransferFunction: kCVImageBufferTransferFunction_ITU_R_709_2,
@@ -129,10 +141,11 @@ final class HEVCEncoder {
         }
 
         // Ceiling so busy scenes can't spike the data rate (bytes per one-second window).
-        let ceilingBytes = Double(preset.ceilingBitrate) / 8.0
+        let ceiling = ceilingBitrate ?? preset.ceilingBitrate
+        let ceilingBytes = Double(ceiling) / 8.0
         let ceilingStatus = VTSessionSetProperty(created, key: kVTCompressionPropertyKey_DataRateLimits,
                                                  value: [ceilingBytes, 1.0] as CFArray)
-        let ceilingText = ceilingStatus == noErr ? ", max \(preset.ceilingBitrate / 1_000_000) Mbps" : ""
+        let ceilingText = ceilingStatus == noErr ? ", max \(ceiling / 1_000_000) Mbps" : ""
 
         switch preset.mode {
         case .quality(let quality):
@@ -142,12 +155,14 @@ final class HEVCEncoder {
                 modeDescription = "Quality-based\(ceilingText)"
             } else {
                 // This Mac's encoder doesn't do constant quality: fall back to an average bitrate.
-                let fallback = preset.fallbackBitrate
+                let fallback = ceilingBitrate.map { $0 * 2 / 3 } ?? preset.fallbackBitrate
                 VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate,
                                      value: NSNumber(value: fallback))
                 modeDescription = "Fixed \(fallback / 1_000_000) Mbps (this Mac doesn't support quality-based encoding)"
             }
-        case .bitrate(let bitrate):
+        case .bitrate(let presetBitrate):
+            // A smaller copy keeps the same ratio of average to ceiling as the preset.
+            let bitrate = ceilingBitrate.map { Int(Double($0) * Double(presetBitrate) / Double(preset.ceilingBitrate)) } ?? presetBitrate
             VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate,
                                  value: NSNumber(value: bitrate))
             modeDescription = "Fixed \(bitrate / 1_000_000) Mbps"
@@ -161,6 +176,11 @@ final class HEVCEncoder {
             return
         }
         let pts = CMTime(value: Int64(frame.frameIndex) * frameDuration.value, timescale: frameDuration.timescale)
+        if forceKeyFrame && frame.frameIndex > 0 {
+            // A segment starts here. Make the encoder finish every earlier frame first, so no
+            // B-frame from the previous segment comes out after this keyframe.
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: CMTimeSubtract(pts, frameDuration))
+        }
         let options: CFDictionary? = forceKeyFrame
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
             : nil

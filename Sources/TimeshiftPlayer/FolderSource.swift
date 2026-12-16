@@ -17,15 +17,29 @@ extension SegmentMirror: SegmentSource {}
 /// Plays a recording straight from its folder (the Recorder's own folder, an external drive or a
 /// network share). Re-reads the folder every second, so it can follow a recording still in progress.
 final class FolderSource: SegmentSource {
+    /// Where the segment files being played are: the recording's folder, or its "1080" subfolder.
     let folder: URL
+    /// The recording's folder (session.json, markers, captions).
+    let rootFolder: URL
+    /// True when playing the 1080 copy.
+    let isPlaying1080: Bool
     private let lock = NSLock()
     private var session: SessionInfo
     private var segments: [SegmentInfo] = []
     private var timer: DispatchSourceTimer?
 
-    init?(folder: URL) {
+    /// Plays the 1080 copy if `prefer1080` is set and it's there, or if it's the only copy in the folder
+    /// (a Player that downloaded only 1080).
+    init?(folder: URL, prefer1080: Bool = false) {
         guard let info = FolderSource.readSession(in: folder) else { return nil }
-        self.folder = folder
+        let small = folder.appendingPathComponent(Timeshift.hd1080Rendition, isDirectory: true)
+        let fm = FileManager.default
+        let hasFull = fm.fileExists(atPath: folder.appendingPathComponent("segments.json").path)
+        let hasSmall = fm.fileExists(atPath: small.appendingPathComponent("segments.json").path)
+        let use1080 = hasSmall && (prefer1080 || !hasFull)
+        isPlaying1080 = use1080
+        self.rootFolder = folder
+        self.folder = use1080 ? small : folder
         self.session = info
         reload()
     }
@@ -35,7 +49,8 @@ final class FolderSource: SegmentSource {
     var snapshot: SegmentMirror.Snapshot {
         lock.withLock {
             let end = segments.last?.endFrame ?? 0
-            return SegmentMirror.Snapshot(session: session, localFrames: end,
+            return SegmentMirror.Snapshot(session: session, localStartFrame: segments.first?.startFrame ?? 0,
+                                          localFrames: end,
                                           remoteFrames: max(end, session.isRecording ? session.recordedFrames : end),
                                           localSegments: segments.count, remoteSegments: segments.count, error: nil)
         }
@@ -62,7 +77,7 @@ final class FolderSource: SegmentSource {
     }
 
     private func reload() {
-        if let info = FolderSource.readSession(in: folder) { lock.withLock { session = info } }
+        if let info = FolderSource.readSession(in: rootFolder) { lock.withLock { session = info } }
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("segments.json")),
               let list = try? Timeshift.jsonDecoder.decode([SegmentInfo].self, from: data) else { return }
         let known = lock.withLock { segments }
@@ -151,11 +166,13 @@ final class FolderAnnotations {
         markerDate = write(markers, to: markersURL)
     }
 
-    func renameMarker(id: String, to label: String) {
+    func editMarker(id: String, label: String, frame: Int) {
         _ = reload()
         guard let index = markers.firstIndex(where: { $0.id == id }) else { return }
         markers[index].label = label
+        markers[index].frame = max(0, frame)
         markers[index].updatedAt = Date()
+        markers.sort { $0.frame < $1.frame }
         markerDate = write(markers, to: markersURL)
     }
 

@@ -26,6 +26,42 @@ final class PlayerModel: ObservableObject {
     @Published var isPlaying = false
     @Published var positionFrame = 0
     @Published var downloadedFrames = 0
+    /// First frame this Player has (when it downloads from a cue instead of the beginning).
+    @Published var downloadedStartFrame = 0
+
+    /// Disk space information for the Info tab.
+    struct StorageInfo {
+        var freeBytes: Int64?
+        var recordingBytes: Int64 = 0
+        var allDownloadsBytes: Int64 = 0
+        var bytesPerSecond: Double?
+        var hoursLeft: Double? {
+            guard let freeBytes, let bytesPerSecond, bytesPerSecond > 0 else { return nil }
+            return Double(freeBytes) / bytesPerSecond / 3600
+        }
+    }
+    @Published var storage = StorageInfo()
+
+    /// A recording this Player has downloaded (in its cache).
+    struct DownloadedRecording: Identifiable {
+        let id: String
+        let title: String
+        let folder: URL
+        let bytes: Int64
+    }
+    @Published var downloads: [DownloadedRecording] = []
+    private var lastStorageCheck = Date.distantPast
+    private var checkingStorage = false
+
+    /// Set while asking where to start downloading a recording.
+    @Published var startChoice: StartChoice?
+
+    struct StartChoice: Identifiable {
+        let session: SessionInfo
+        let markers: [Marker]
+        let changing: Bool       // true for "Change Start…" on the open recording
+        var id: String { session.id }
+    }
     @Published var recordedFrames = 0
     @Published var sessionIsRecording = false
     @Published var waitingForMedia = false
@@ -36,7 +72,9 @@ final class PlayerModel: ObservableObject {
 
     // Markers
     @Published var markers: [Marker] = []
-    @Published var presets: [MarkerPreset] = MarkerPreset.defaults
+    @Published var presets: [MarkerPreset] = MarkerPreset.defaults {
+        didSet { shortcuts.setPresets(presets) }
+    }
     @Published var unsentMarkerChanges = 0
 
     // Captions
@@ -95,12 +133,216 @@ final class PlayerModel: ObservableObject {
     let preview = PreviewSink()
     private var captionSync: CaptionSync?
     private var markerSync: MarkerSync?
-    private var keyMonitor: KeyMonitor?
+    private var shortcutMonitor: ShortcutMonitor?
+    let shortcuts = ShortcutStore(storageKey: "shortcuts", actions: PlayerModel.shortcutActions)
+
+    static let shortcutActions: [ShortcutStore.Action] = [
+        .init("playPause", "Play / pause", section: "Transport", default: KeyCombo(49, "Space")),
+        .init("frameBack", "Back 1 frame", section: "Transport", default: KeyCombo(123, "←")),
+        .init("frameForward", "Forward 1 frame", section: "Transport", default: KeyCombo(124, "→")),
+        .init("back10", "Back 10 seconds", section: "Transport", default: KeyCombo(123, "←", shift: true)),
+        .init("forward10", "Forward 10 seconds", section: "Transport", default: KeyCombo(124, "→", shift: true)),
+        .init("goToStart", "Go to start", section: "Transport", default: KeyCombo(115, "Home")),
+        .init("previousMarker", "Previous marker", section: "Transport", default: KeyCombo(33, "[")),
+        .init("nextMarker", "Next marker", section: "Transport", default: KeyCombo(30, "]")),
+        .init("goTo", "Go to time…", section: "Transport", default: KeyCombo(5, "G", command: true)),
+        .init("behindLive", "Go to minutes behind live", section: "Transport", default: KeyCombo(37, "L", command: true)),
+        .init("addMarker", "Add marker", section: "Markers", default: KeyCombo(46, "M", shift: true)),
+        .init("monitor", "Audio monitor on / off (hold and press 1–8 to mute a channel)", section: "Audio monitor",
+              default: KeyCombo(46, "M")),
+    ]
     private let browser = RecorderBrowser()
     private var client: RecorderClient?
     private var mirror: SegmentSource?
 
     // Playing straight from a recordings folder (no Recorder needed)
+    /// Bitfocus Companion control on port 8764.
+    @Published var companionControlEnabled = UserDefaults.standard.object(forKey: "companionControl") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(companionControlEnabled, forKey: "companionControl")
+            updateControlServer()
+        }
+    }
+    @Published var companionControlStatus = ""
+    private lazy var controlServer: PlayerControlServer = {
+        let server = PlayerControlServer(model: self)
+        server.onStatusChange = { [weak self] status in
+            DispatchQueue.main.async {
+                if status.hasPrefix("Sharing on port") {
+                    self?.companionControlStatus = "Listening on port \(PlayerControlServer.port)."
+                } else if status.contains("failed") {
+                    self?.companionControlStatus = "Couldn't use port \(PlayerControlServer.port). Another app may be using it."
+                }
+            }
+        }
+        return server
+    }()
+
+    private func updateControlServer() {
+        if companionControlEnabled {
+            do {
+                try controlServer.start()
+            } catch {
+                companionControlStatus = "Couldn't start Companion control: \(error.localizedDescription)"
+            }
+        } else {
+            controlServer.stop()
+            companionControlStatus = "Off."
+        }
+    }
+
+    // MARK: Where a new download starts
+
+    /// What the Player does with a recording it hasn't downloaded before.
+    enum StartMode: String, CaseIterable, Identifiable {
+        case immediately, waitForMarker, ask
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .immediately: return "Download right away, from the beginning"
+            case .waitForMarker: return "Wait for a marker, then download from just before it"
+            case .ask: return "Ask where to start each time"
+            }
+        }
+    }
+
+    @Published var startMode = StartMode(rawValue: UserDefaults.standard.string(forKey: "startMode") ?? "") ?? .ask {
+        didSet { UserDefaults.standard.set(startMode.rawValue, forKey: "startMode") }
+    }
+    /// The marker to wait for (matched by name, ignoring case).
+    @Published var startMarkerLabel = UserDefaults.standard.string(forKey: "startMarkerLabel") ?? "Walk-in" {
+        didSet { UserDefaults.standard.set(startMarkerLabel, forKey: "startMarkerLabel") }
+    }
+    /// How far before that marker the download starts.
+    @Published var startPrerollSeconds = UserDefaults.standard.object(forKey: "startPrerollSeconds") as? Int ?? 30 {
+        didSet { UserDefaults.standard.set(startPrerollSeconds, forKey: "startPrerollSeconds") }
+    }
+    /// The recording waiting for its start marker (nothing is downloaded until it appears).
+    @Published var waitingForMarkerSessionID: String?
+    private var checkingMarker = false
+
+    /// Opens a recording this Player hasn't started before, following the start setting.
+    private func beginNewDownload(_ session: SessionInfo, client: RecorderClient) {
+        switch startMode {
+        case .ask:
+            askForStart(session, client: client, changing: false)
+        case .immediately:
+            waitingForMarkerSessionID = nil
+            openSession(session, client: client, startFrame: 0)
+        case .waitForMarker:
+            waitingForMarkerSessionID = session.id
+            checkForStartMarker(session, client: client)
+        }
+    }
+
+    /// Opens the recording once its start marker exists. Called again every few seconds while waiting.
+    private func checkForStartMarker(_ session: SessionInfo, client: RecorderClient) {
+        guard !checkingMarker else { return }
+        checkingMarker = true
+        let label = startMarkerLabel.trimmingCharacters(in: .whitespaces)
+        let preroll = startPrerollSeconds
+        Task {
+            let markers = (try? await client.markers(sessionID: session.id)) ?? []
+            let found = markers.filter { $0.label.caseInsensitiveCompare(label) == .orderedSame }
+                .min { $0.frame < $1.frame }
+            await MainActor.run {
+                self.checkingMarker = false
+                guard self.waitingForMarkerSessionID == session.id, self.client === client,
+                      let found else { return }
+                self.waitingForMarkerSessionID = nil
+                let start = max(0, found.frame - Int((Double(preroll) * session.fps).rounded()))
+                self.openSession(session, client: client, startFrame: start)
+            }
+        }
+    }
+
+    /// "Choose Start…" while waiting: stop waiting and pick a start by hand.
+    func chooseStartInsteadOfWaiting() {
+        guard let id = waitingForMarkerSessionID, let client,
+              let session = sessions.first(where: { $0.id == id }) else { return }
+        waitingForMarkerSessionID = nil
+        askForStart(session, client: client, changing: false)
+    }
+
+    var waitingForMarkerText: String? {
+        guard let id = waitingForMarkerSessionID, let session = sessions.first(where: { $0.id == id }) else { return nil }
+        let before = startPrerollSeconds > 0 ? ", then downloading from \(startPrerollSeconds) s before it" : ""
+        return "Waiting for the “\(startMarkerLabel)” marker on \(session.displayTitle)\(before)."
+    }
+
+    // MARK: Download size (4K or the 1080 copy)
+
+    /// Which copy this Player downloads. "full" is the recording's own size (4K); "1080" the smaller copy.
+    enum DownloadSize: String, CaseIterable, Identifiable {
+        case full
+        case hd1080 = "1080"
+        var id: String { rawValue }
+        var title: String { self == .full ? "4K (full size)" : "1080 (smaller download)" }
+        /// What the Recorder calls this copy (nil for the full size).
+        var rendition: String? { self == .full ? nil : Timeshift.hd1080Rendition }
+    }
+
+    /// This venue's choice, used for every recording unless one is switched by hand.
+    @Published var defaultDownloadSize = DownloadSize(rawValue: UserDefaults.standard.string(forKey: "downloadSize") ?? "") ?? .full {
+        didSet {
+            guard oldValue != defaultDownloadSize else { return }
+            UserDefaults.standard.set(defaultDownloadSize.rawValue, forKey: "downloadSize")
+            // Apply it to the open recording too, unless that one was switched by hand.
+            if let session = currentSession, !folderMode, savedSize(for: session.id) == nil {
+                reopenCurrent()
+            }
+        }
+    }
+
+    /// The copy being played right now (shown next to the recording picker).
+    @Published var playingSize: DownloadSize = .full
+
+    /// The copy to use for a recording: its own choice if it was switched by hand, otherwise this
+    /// venue's default. Falls back to the full size if the recording has no 1080 copy.
+    func downloadSize(for session: SessionInfo) -> DownloadSize {
+        let wanted = savedSize(for: session.id) ?? defaultDownloadSize
+        return wanted == .hd1080 && !session.has1080Copy ? .full : wanted
+    }
+
+    /// Switches the open recording to the other copy (remembered for that recording only).
+    func setSize(_ size: DownloadSize) {
+        guard let session = currentSession, !folderMode, size != playingSize else { return }
+        if size == defaultDownloadSize {
+            try? FileManager.default.removeItem(at: sizeURL(session.id))
+        } else if let data = try? JSONEncoder().encode(["size": size.rawValue]) {
+            try? FileManager.default.createDirectory(at: sizeURL(session.id).deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            try? data.write(to: sizeURL(session.id), options: .atomic)
+        }
+        reopenCurrent()
+    }
+
+    private func sizeURL(_ id: String) -> URL {
+        cacheRoot.appendingPathComponent(id, isDirectory: true).appendingPathComponent("size.json")
+    }
+
+    /// The size picked by hand for this recording, if any.
+    private func savedSize(for id: String) -> DownloadSize? {
+        guard let data = try? Data(contentsOf: sizeURL(id)),
+              let value = try? JSONDecoder().decode([String: String].self, from: data) else { return nil }
+        return value["size"].flatMap(DownloadSize.init(rawValue:))
+    }
+
+    /// Reopens the current recording (for example with the other copy) at the same position.
+    private func reopenCurrent() {
+        guard let client, let session = currentSession, !folderMode else { return }
+        let position = positionFrame
+        let wasPlaying = isPlaying
+        let start = SegmentMirror.savedStart(cacheRoot: cacheRoot, sessionID: session.id) ?? position
+        openSession(session, client: client, startFrame: start)
+        if position != start {
+            // Not clamped to what's downloaded: the other copy may still be catching up to here.
+            positionFrame = position
+            engine?.seek(to: position)
+        }
+        if wasPlaying { togglePlay() }
+    }
+
     @Published var folderMode = false
     /// Playing the Player's own downloaded copies (the cache).
     @Published var playingDownloads = false
@@ -148,9 +390,11 @@ final class PlayerModel: ObservableObject {
         }
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
         sessionTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refreshSessions() }
-        keyMonitor = KeyMonitor { [weak self] characters, keyCode, flags in
-            self?.handleKey(characters, keyCode: keyCode, shift: flags.contains(.shift)) ?? false
-        }
+        shortcuts.setPresets(presets)
+        shortcutMonitor = ShortcutMonitor(store: shortcuts, chordAction: "monitor",
+                                          perform: { [weak self] in self?.performShortcut($0) ?? false },
+                                          onChord: { [weak self] channel in self?.toggleMonitorChannel(channel - 1) })
+        updateControlServer()
     }
 
     // MARK: Connection
@@ -177,6 +421,7 @@ final class PlayerModel: ObservableObject {
 
     func connect(url: URL) {
         let client = RecorderClient(baseURL: url)
+        waitingForMarkerSessionID = nil
         if folderMode {
             folderMode = false
             playingDownloads = false
@@ -190,7 +435,10 @@ final class PlayerModel: ObservableObject {
         Task {
             do {
                 let list = try await client.sessions()
+                // The Recorder's presets, for choosing the start marker before anything is open.
+                let recorderPresets = try? await client.presets()
                 await MainActor.run {
+                    if let recorderPresets, !recorderPresets.isEmpty, self.markerSync == nil { self.presets = recorderPresets }
                     self.client = client
                     self.connectedURL = url
                     if let host = url.host, let port = url.port {
@@ -226,9 +474,14 @@ final class PlayerModel: ObservableObject {
             guard let list = try? await client.sessions() else { return }
             await MainActor.run {
                 self.sessions = list
+                if let waiting = self.waitingForMarkerSessionID,
+                   let session = list.first(where: { $0.id == waiting }) {
+                    self.checkForStartMarker(session, client: client)
+                }
                 if let current = self.currentSession, let newest = list.first {
                     self.newerSessionAvailable = newest.startedAt > current.startedAt
-                } else if self.selectedSessionID == nil, let newest = list.first {
+                } else if self.selectedSessionID == nil, self.startChoice == nil, self.waitingForMarkerSessionID == nil,
+                          let newest = list.first, !self.declinedStart.contains(newest.id) {
                     self.openSession(newest.id)
                 }
             }
@@ -243,18 +496,73 @@ final class PlayerModel: ObservableObject {
             return
         }
         guard let client, let session = sessions.first(where: { $0.id == id }) else { return }
+        // Use the start chosen earlier for this recording, or ask.
+        if let saved = SegmentMirror.savedStart(cacheRoot: cacheRoot, sessionID: id) {
+            waitingForMarkerSessionID = nil
+            openSession(session, client: client, startFrame: saved)
+        } else {
+            beginNewDownload(session, client: client)
+        }
+    }
+
+    private func askForStart(_ session: SessionInfo, client: RecorderClient, changing: Bool) {
+        guard startChoice?.session.id != session.id else { return }
+        Task {
+            let markers = (try? await client.markers(sessionID: session.id)) ?? []
+            let fresh = (try? await client.session(id: session.id)) ?? session
+            await MainActor.run {
+                self.startChoice = StartChoice(session: fresh, markers: markers.sorted { $0.frame < $1.frame },
+                                               changing: changing)
+            }
+        }
+    }
+
+    /// "Change Start…": pick a new download start for the open recording.
+    func changeStart() {
+        guard !folderMode, let client, let session = currentSession else { return }
+        askForStart(session, client: client, changing: true)
+    }
+
+    /// Called by the start chooser.
+    func chooseStart(_ frame: Int) {
+        guard let choice = startChoice, let client else { return }
+        startChoice = nil
+        if choice.changing, let mirror = mirror as? SegmentMirror, choice.session.id == selectedSessionID {
+            mirror.setStart(frame)
+            seek(to: frame)
+        } else {
+            openSession(choice.session, client: client, startFrame: frame)
+        }
+    }
+
+    func cancelStartChoice() {
+        if let choice = startChoice, !choice.changing { declinedStart.insert(choice.session.id) }
+        startChoice = nil
+    }
+
+    /// Recordings the user chose not to open, so they aren't offered again automatically.
+    private var declinedStart: Set<String> = []
+
+    private func openSession(_ session: SessionInfo, client: RecorderClient, startFrame: Int) {
+        let id = session.id
         let restartOutput = outputActive
         closeSession()
         selectedSessionID = id
         newerSessionAvailable = false
-        let mirror = SegmentMirror(client: client, session: session, cacheRoot: cacheRoot)
+        var size = downloadSize(for: session)
+        // The 1080 copy plays out in the matching 1080 mode. Without one, use the full size.
+        let hdOutput = size == .hd1080 ? session.as1080Output() : nil
+        if hdOutput == nil { size = .full }
+        let mirror = SegmentMirror(client: client, session: session, cacheRoot: cacheRoot, startFrame: startFrame,
+                                   rendition: size.rendition)
+        playingSize = size
         mirror.start()
-        let engine = PlaybackEngine(session: session, mirror: mirror, preview: preview)
-        engine.start(at: 0)
-        let markerSync = MarkerSync(client: client, sessionID: session.id, cacheFolder: mirror.folder)
+        let engine = PlaybackEngine(session: hdOutput ?? session, mirror: mirror, preview: preview)
+        engine.start(at: startFrame)
+        let markerSync = MarkerSync(client: client, sessionID: session.id, cacheFolder: mirror.rootFolder)
         markerSync.start()
         self.markerSync = markerSync
-        let captionSync = CaptionSync(client: client, sessionID: session.id, cacheFolder: mirror.folder)
+        let captionSync = CaptionSync(client: client, sessionID: session.id, cacheFolder: mirror.rootFolder)
         captionSync.start()
         self.captionSync = captionSync
         let monitor = audioMonitor
@@ -265,7 +573,7 @@ final class PlayerModel: ObservableObject {
         self.mirror = mirror
         self.engine = engine
         isPlaying = false
-        positionFrame = 0
+        positionFrame = startFrame
         if restartOutput { startOutput() }
     }
 
@@ -290,6 +598,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func openFolder(_ url: URL) {
+        waitingForMarkerSessionID = nil
         let found = FolderSource.recordings(in: url)
         guard !found.isEmpty else {
             connectionStatus = "No Timeshift recordings in \(url.lastPathComponent)."
@@ -310,14 +619,23 @@ final class PlayerModel: ObservableObject {
     }
 
     private func openLocalSession(_ id: String) {
-        guard let folder = localFolders[id], let source = FolderSource(folder: folder) else { return }
+        // Downloaded copies follow the size setting; other folders play the full size when they have it.
+        let prefer1080 = playingDownloads && (savedSize(for: id) ?? defaultDownloadSize) == .hd1080
+        guard let folder = localFolders[id], let source = FolderSource(folder: folder, prefer1080: prefer1080) else { return }
         let session = source.snapshot.session
+        // The 1080 copy plays out in the matching 1080 mode.
+        let outputSession = source.isPlaying1080 ? session.as1080Output() : nil
+        if source.isPlaying1080 && outputSession == nil {
+            connectionStatus = "Can't play this 1080 copy: no 1080 output mode matches \(session.formatName)."
+            return
+        }
+        playingSize = source.isPlaying1080 ? .hd1080 : .full
         let restartOutput = outputActive
         closeSession()
         selectedSessionID = id
         newerSessionAvailable = false
         source.start()
-        let engine = PlaybackEngine(session: session, mirror: source, preview: preview)
+        let engine = PlaybackEngine(session: outputSession ?? session, mirror: source, preview: preview)
         engine.start(at: 0)
         let monitor = audioMonitor
         engine.onAudio = { [weak monitor] audio in monitor?.push(audio) }
@@ -471,59 +789,7 @@ final class PlayerModel: ObservableObject {
 
     func frame(fromTyped text: String) -> Int? {
         guard let session = currentSession else { return nil }
-        var input = text.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !input.isEmpty else { return nil }
-
-        // Time of day ("10:15 am", "2:30:15pm").
-        let isPM = input.hasSuffix("pm") || input.hasSuffix("p")
-        let isAM = input.hasSuffix("am") || input.hasSuffix("a")
-        if isAM || isPM {
-            input = input.trimmingCharacters(in: CharacterSet(charactersIn: "apm ").union(.whitespaces))
-            let parts = input.split(separator: ":").compactMap { Int($0) }
-            guard (1...3).contains(parts.count), parts[0] >= 1, parts[0] <= 12 else { return nil }
-            let hour = parts[0] % 12 + (isPM ? 12 : 0)
-            let minute = parts.count > 1 ? parts[1] : 0
-            let second = parts.count > 2 ? parts[2] : 0
-            guard let date = Calendar.current.date(bySettingHour: hour, minute: minute, second: second,
-                                                   of: session.startedAt) else { return nil }
-            return max(0, session.frame(forSeconds: date.timeIntervalSince(session.startedAt)))
-        }
-
-        // Colons are time, a period means frames:
-        //   1:23:45      -> 1 h 23 min 45 s
-        //   1:23         -> 1 min 23 s
-        //   90           -> 90 s
-        //   1:23.12      -> 1 min 23 s 12 frames
-        //   1:23:45.12   -> 1 h 23 min 45 s 12 frames
-        //   0:01:23:12   -> full timecode: 1 min 23 s 12 frames
-        let fps = session.nominalFPS
-        var frames = 0
-        var clock = input
-        var framesGiven = false
-        if let dot = input.lastIndex(where: { $0 == "." || $0 == ";" }) {
-            guard let f = Int(input[input.index(after: dot)...]) else { return nil }
-            frames = f
-            framesGiven = true
-            clock = String(input[..<dot])
-        }
-        let pieces = clock.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        let numbers = pieces.compactMap { Int($0) }
-        guard !pieces.isEmpty, numbers.count == pieces.count, numbers.allSatisfy({ $0 >= 0 }) else { return nil }
-        var h = 0, m = 0, sec = 0
-        switch (numbers.count, framesGiven) {
-        case (1, _):
-            sec = numbers[0]
-        case (2, _):
-            m = numbers[0]; sec = numbers[1]
-        case (3, _):
-            h = numbers[0]; m = numbers[1]; sec = numbers[2]
-        case (4, false):
-            h = numbers[0]; m = numbers[1]; sec = numbers[2]; frames = numbers[3]
-        default:
-            return nil
-        }
-        guard frames < fps else { return nil }
-        return (h * 3600 + m * 60 + sec) * fps + frames
+        return TimeInput.frame(from: text, session: session)
     }
 
     func goBehindLive() {
@@ -533,8 +799,8 @@ final class PlayerModel: ObservableObject {
 
     func seek(to frame: Int) {
         guard let engine else { return }
-        let limit = max(0, downloadedFrames - 1)
-        let target = min(max(0, frame), limit)
+        let limit = max(downloadedStartFrame, downloadedFrames - 1)
+        let target = min(max(downloadedStartFrame, frame), limit)
         positionFrame = target
         engine.seek(to: target)
     }
@@ -555,14 +821,14 @@ final class PlayerModel: ObservableObject {
 
     func addMarker(preset: MarkerPreset) { addMarker(label: preset.label, color: preset.color) }
 
-    func renameMarker(_ marker: Marker, to label: String) {
+    func editMarker(_ marker: Marker, label: String, frame: Int) {
         guard canEdit, marker.authorID == MachineIdentity.id else { return }
         if let annotations {
-            annotations.renameMarker(id: marker.id, to: label)
+            annotations.editMarker(id: marker.id, label: label, frame: frame)
             markers = annotations.markers
             return
         }
-        markerSync?.rename(marker, to: label)
+        markerSync?.edit(marker, label: label, frame: frame)
         refreshMarkers()
     }
 
@@ -766,6 +1032,84 @@ final class PlayerModel: ObservableObject {
         if active != activeCaption { activeCaption = active }
     }
 
+    // MARK: Storage
+
+    /// Measures free space and folder sizes every 5 seconds, off the main thread.
+    private func refreshStorageIfNeeded() {
+        guard !checkingStorage, Date().timeIntervalSince(lastStorageCheck) > 5 else { return }
+        checkingStorage = true
+        lastStorageCheck = Date()
+        let folder = mirror?.folder
+        let cache = cacheRoot
+        let session = currentSession
+        let span = max(0, downloadedFrames - downloadedStartFrame)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var info = StorageInfo()
+            let volumeURL = folder ?? cache
+            let values = try? volumeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            info.freeBytes = values?.volumeAvailableCapacityForImportantUsage
+            if let folder {
+                info.recordingBytes = Self.folderSize(folder)
+                // The full-size folder also holds the 1080 subfolder; don't count it.
+                if folder.lastPathComponent != Timeshift.hd1080Rendition {
+                    info.recordingBytes -= Self.folderSize(folder.appendingPathComponent(Timeshift.hd1080Rendition))
+                }
+            }
+            info.allDownloadsBytes = Self.folderSize(cache)
+            let found = FolderSource.recordings(in: cache).map {
+                DownloadedRecording(id: $0.info.id, title: $0.info.displayTitle.replacingOccurrences(of: " (recording)", with: ""),
+                                    folder: $0.folder, bytes: Self.folderSize($0.folder))
+            }
+            if let session {
+                let seconds = Double(span) / session.fps
+                if seconds > 10, info.recordingBytes > 0 {
+                    info.bytesPerSecond = Double(info.recordingBytes) / seconds
+                } else {
+                    // Not enough downloaded yet: assume the recording's maximum data rate.
+                    info.bytesPerSecond = Double(session.videoBitrate + 48_000 * (session.audioBitsPerSample ?? 24) * session.audioChannels) / 8
+                }
+            }
+            DispatchQueue.main.async {
+                self?.storage = info
+                self?.downloads = found
+                self?.checkingStorage = false
+            }
+        }
+    }
+
+    /// True if this downloaded recording is the one playing right now.
+    func isOpen(_ download: DownloadedRecording) -> Bool {
+        guard download.id == selectedSessionID else { return false }
+        return !folderMode || playingDownloads
+    }
+
+    /// Permanently deletes a downloaded copy (the Recorder still has the original).
+    func deleteDownload(_ download: DownloadedRecording) {
+        if isOpen(download) {
+            closeSession()
+            selectedSessionID = nil
+        }
+        declinedStart.insert(download.id)    // don't immediately offer it again
+        try? FileManager.default.removeItem(at: download.folder)
+        downloads.removeAll { $0.id == download.id }
+        if playingDownloads, let root = folderRoot {
+            let found = FolderSource.recordings(in: root)
+            localFolders = Dictionary(found.map { ($0.info.id, $0.folder) }, uniquingKeysWith: { first, _ in first })
+            sessions = found.map(\.info)
+        }
+        lastStorageCheck = .distantPast      // refresh the numbers right away
+    }
+
+    private static func folderSize(_ url: URL) -> Int64 {
+        guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey],
+                                                         options: [.skipsHiddenFiles]) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in files {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total
+    }
+
     // MARK: Audio monitor
 
     func toggleMonitorChannel(_ channel: Int) {
@@ -785,33 +1129,35 @@ final class PlayerModel: ObservableObject {
 
     // MARK: Keyboard
 
-    private func handleKey(_ characters: String, keyCode: UInt16, shift: Bool) -> Bool {
-        switch keyCode {
-        case 49: togglePlay(); return true                                // space
-        case 123: shift ? jump(seconds: -10) : step(-1); return true      // left arrow
-        case 124: shift ? jump(seconds: 10) : step(1); return true        // right arrow
-        case 115: goToStart(); return true                                // home
-        default: break
+    /// Runs a keyboard shortcut (see Settings → Shortcuts). Returns false if it didn't apply.
+    private func performShortcut(_ id: String) -> Bool {
+        switch id {
+        case "playPause": togglePlay()
+        case "frameBack": step(-1)
+        case "frameForward": step(1)
+        case "back10": jump(seconds: -10)
+        case "forward10": jump(seconds: 10)
+        case "goToStart": goToStart()
+        case "previousMarker": previousMarker()
+        case "nextMarker": nextMarker()
+        case "goTo": goToFocusRequest += 1
+        case "behindLive": goBehindLive()
+        case "addMarker": addMarker(label: "Marker", color: "blue")
+        case "monitor": monitorEnabled.toggle()
+        default:
+            guard id.hasPrefix("preset."), let preset = presets.first(where: { "preset.\($0.id)" == id }) else { return false }
+            addMarker(preset: preset)
         }
-        switch characters {
-        case "[": previousMarker(); return true
-        case "]": nextMarker(); return true
-        case "m": addMarker(label: "Marker", color: "blue"); return true
-        default: break
-        }
-        if let number = Int(characters), number >= 1, number <= presets.count {
-            addMarker(preset: presets[number - 1])
-            return true
-        }
-        return false
+        return true
     }
 
     // MARK: Periodic update
 
     private func tick() {
         monitorLevels = audioMonitor.takeLevels()
+        refreshStorageIfNeeded()
         guard let engine, let mirror else {
-            statusText = client == nil ? "" : "Choose a recording."
+            statusText = client == nil ? "" : (waitingForMarkerText ?? "Choose a recording.")
             return
         }
         refreshMarkers()
@@ -819,6 +1165,7 @@ final class PlayerModel: ObservableObject {
         positionFrame = engine.displayedFrame
         refreshCaptions()
         downloadedFrames = snapshot.localFrames
+        downloadedStartFrame = snapshot.localStartFrame
         recordedFrames = max(snapshot.session.recordedFrames, snapshot.remoteFrames)
         sessionIsRecording = snapshot.session.isRecording
         waitingForMedia = engine.isWaitingForMedia && isPlaying
@@ -827,6 +1174,7 @@ final class PlayerModel: ObservableObject {
         }
 
         var messages: [String] = []
+        if let waiting = waitingForMarkerText { messages.append(waiting) }
         if let error = snapshot.error { messages.append(error) }
         if let error = engine.readerError { messages.append(error) }
         if playingDownloads, !snapshot.session.isRecording, snapshot.localFrames < snapshot.session.publishedFrames {

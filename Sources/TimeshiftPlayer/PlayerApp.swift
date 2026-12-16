@@ -5,33 +5,48 @@ import TimeshiftCore
 @main
 struct PlayerApp: App {
     @StateObject private var model = PlayerModel()
+    @StateObject private var updater = Updater(appName: "Timeshift Player", assetKeyword: "player")
 
     var body: some Scene {
         WindowGroup("Timeshift Player") {
             PlayerView(model: model)
                 .frame(minWidth: 1000, minHeight: 780)
+                .onAppear {
+                    let player = model
+                    updater.busyReason = {
+                        player.isPlaying ? "Playback is running. Pause it before updating." : nil
+                    }
+                    updater.start()
+                }
         }
         .windowResizability(.contentMinSize)
         .commands {
-            CommandMenu("Transport") {
-                // Single-key shortcuts (Space, arrows, Home, [ ], M, 1-9) are handled by a key
-                // monitor so they don't fire while typing in a text field.
-                Button(model.isPlaying ? "Pause  (Space)" : "Play  (Space)") { model.togglePlay() }
-                Button("Back 1 Frame  (←)") { model.step(-1) }
-                Button("Forward 1 Frame  (→)") { model.step(1) }
-                Button("Back 10 Seconds  (⇧←)") { model.jump(seconds: -10) }
-                Button("Forward 10 Seconds  (⇧→)") { model.jump(seconds: 10) }
-                Divider()
-                Button("Previous Marker  ([)") { model.previousMarker() }
-                Button("Next Marker  (])") { model.nextMarker() }
-                Button("Add Marker  (M)") { model.addMarker(label: "Marker", color: "blue") }
-                Divider()
-                Button("Go to Time…") { model.goToFocusRequest += 1 }
-                    .keyboardShortcut("g", modifiers: [.command])
-                Button("Go to Start  (Home)") { model.goToStart() }
-                Button("Go to \(model.jumpMinutes) Minutes Behind Live") { model.goBehindLive() }
-                    .keyboardShortcut("l", modifiers: [.command])
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { Task { await updater.check(manual: true) } }
+                    .disabled(updater.isChecking || updater.isInstalling)
             }
+            CommandMenu("Transport") {
+                // Shortcuts are handled by a key monitor (changeable in Settings → Shortcuts),
+                // so the keys are shown in the titles rather than as menu shortcuts.
+                let keys = model.shortcuts
+                Button((model.isPlaying ? "Pause" : "Play") + "  (\(keys.display("playPause")))") { model.togglePlay() }
+                Button("Back 1 Frame  (\(keys.display("frameBack")))") { model.step(-1) }
+                Button("Forward 1 Frame  (\(keys.display("frameForward")))") { model.step(1) }
+                Button("Back 10 Seconds  (\(keys.display("back10")))") { model.jump(seconds: -10) }
+                Button("Forward 10 Seconds  (\(keys.display("forward10")))") { model.jump(seconds: 10) }
+                Divider()
+                Button("Previous Marker  (\(keys.display("previousMarker")))") { model.previousMarker() }
+                Button("Next Marker  (\(keys.display("nextMarker")))") { model.nextMarker() }
+                Button("Add Marker  (\(keys.display("addMarker")))") { model.addMarker(label: "Marker", color: "blue") }
+                Divider()
+                Button("Go to Time…  (\(keys.display("goTo")))") { model.goToFocusRequest += 1 }
+                Button("Go to Start  (\(keys.display("goToStart")))") { model.goToStart() }
+                Button("Go to \(model.jumpMinutes) Minutes Behind Live  (\(keys.display("behindLive")))") { model.goBehindLive() }
+            }
+        }
+
+        Settings {
+            PlayerSettingsView(model: model, updater: updater)
         }
     }
 }
@@ -47,6 +62,11 @@ struct PlayerView: View {
         VStack(spacing: 0) {
             topBar
                 .onChange(of: model.goToFocusRequest) { _ in goToFocused = true }
+                .sheet(item: $model.startChoice) { choice in
+                    StartChooser(choice: choice,
+                                 onStart: { model.chooseStart($0) },
+                                 onCancel: { model.cancelStartChoice() })
+                }
             statusLine
             Divider()
             HSplitView {
@@ -70,6 +90,7 @@ struct PlayerView: View {
                 timeReadout
 
                 TimelineBar(position: model.positionFrame,
+                            downloadedStart: model.downloadedStartFrame,
                             downloaded: model.downloadedFrames,
                             recorded: model.recordedFrames,
                             markers: model.markers,
@@ -95,11 +116,14 @@ struct PlayerView: View {
             Picker("", selection: $sidebar) {
                 Text("Markers").tag("markers")
                 Text("Captions").tag("captions")
+                Text("Info").tag("info")
             }
             .pickerStyle(.segmented)
             .labelsHidden()
             if sidebar == "captions" {
                 CaptionPanel(model: model)
+            } else if sidebar == "info" {
+                InfoPanel(model: model)
             } else {
             MarkerPanel(markers: model.markers,
                         presets: model.presets,
@@ -107,13 +131,16 @@ struct PlayerView: View {
                         session: model.currentSession,
                         canAdd: model.canEdit,
                         canDelete: false,
-                        canRename: { $0.authorID == MachineIdentity.id },
-                        addHint: model.canEdit ? "Keys 1–9 or M add at the playhead"
+                        canEdit: { $0.authorID == MachineIdentity.id },
+                        addHint: model.canEdit ? "Preset keys or \(model.shortcuts.display("addMarker")) add at the playhead"
                             : (model.playingDownloads ? "Read-only on a downloaded copy"
                                : (model.folderMode ? "Read-only while this recording is in progress" : "")),
                         onAddPreset: { model.addMarker(preset: $0) },
                         onAddCustom: { model.addMarker(label: $0, color: $1) },
-                        onRename: { model.renameMarker($0, to: $1) },
+                        onEdit: { model.editMarker($0, label: $1, frame: $2) },
+                        currentFrame: { model.positionFrame },
+                        currentFrameTitle: "Use playhead",
+                        referenceFrame: model.currentSession == nil ? nil : model.positionFrame,
                         onDelete: { _ in },   // only the Recorder can delete markers
                         onJump: { model.jump(to: $0) },
                         onCreatePreset: { model.createPreset(label: $0, color: $1) },
@@ -154,10 +181,31 @@ struct PlayerView: View {
                                                    set: { if !$0.isEmpty { model.openSession($0) } })) {
                 if model.sessions.isEmpty { Text("None").tag("") }
                 ForEach(model.sessions) { session in
-                    Text(session.displayTitle).tag(session.id)
+                    Text(session.displayTitle + (session.has1080Copy ? "  ·  \(session.fullSizeLabel) + 1080" : "")).tag(session.id)
                 }
             }
             .frame(maxWidth: 300)
+
+            if let session = model.currentSession, session.has1080Copy, !model.folderMode {
+                Picker("Size", selection: Binding(get: { model.playingSize }, set: { model.setSize($0) })) {
+                    Text(session.fullSizeLabel).tag(PlayerModel.DownloadSize.full)
+                    Text("1080").tag(PlayerModel.DownloadSize.hd1080)
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .help("Which copy this Player downloads and plays for this recording. Set the usual choice in Settings → Downloads.")
+            } else if model.folderMode, model.playingSize == .hd1080 {
+                Text("1080 copy").font(.caption).foregroundStyle(.secondary)
+            }
+
+            if model.waitingForMarkerSessionID != nil {
+                Button("Start Now…") { model.chooseStartInsteadOfWaiting() }
+                    .help("Stop waiting for the start marker and choose where to start downloading")
+            }
+
+            Button("Change Start…") { model.changeStart() }
+                .disabled(model.folderMode || model.currentSession == nil)
+                .help("Choose where this Player starts downloading this recording")
 
             if model.newerSessionAvailable {
                 Button("New recording started — switch") { model.openNewestSession() }
@@ -208,6 +256,7 @@ struct PlayerView: View {
                 Text(model.timecode(model.positionFrame))
                     .font(.system(size: 34, weight: .medium, design: .monospaced))
                 Text(model.wallClockText).font(.callout).foregroundStyle(.secondary)
+                MarkerCountdown(model: model)
                 HStack(spacing: 6) {
                     Button { model.step(-1) } label: { Label("1 frame", systemImage: "chevron.left") }
                         .help("Back 1 frame (←)")
@@ -291,6 +340,7 @@ struct PlayerView: View {
 /// Scrub bar: dark = not recorded yet, grey = recorded, blue = downloaded and playable.
 struct TimelineBar: View {
     let position: Int
+    let downloadedStart: Int
     let downloaded: Int
     let recorded: Int
     let markers: [Marker]
@@ -309,7 +359,8 @@ struct TimelineBar: View {
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 4).fill(Color.gray.opacity(0.25))
                 RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.45))
-                    .frame(width: x(downloaded))
+                    .frame(width: max(0, x(downloaded) - x(downloadedStart)))
+                    .offset(x: x(downloadedStart))
                 ForEach(markers) { marker in
                     Rectangle()
                         .fill(MarkerColor.color(marker.color))
@@ -362,5 +413,205 @@ struct AudioMonitorBar: View {
                    onToggle: { model.toggleMonitorChannel($0) },
                    onSolo: { model.soloMonitorChannel($0) },
                    onAll: { model.setAllMonitorChannels(on: $0) })
+    }
+}
+
+/// Asks where this Player should start downloading (and playing) a recording.
+struct StartChooser: View {
+    enum Mode: Hashable { case beginning, marker, time, live }
+
+    let choice: PlayerModel.StartChoice
+    let onStart: (Int) -> Void
+    let onCancel: () -> Void
+    @State private var mode: Mode = .beginning
+    @State private var markerID = ""
+    @State private var timeText = ""
+    @State private var problem = ""
+
+    private var session: SessionInfo { choice.session }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(choice.changing ? "Change Where This Player Starts" : "Where Should This Player Start?")
+                .font(.title3.bold())
+            Text(session.displayTitle).foregroundStyle(.secondary)
+            Text("Only video from this point on is downloaded. You can change it later with Change Start…")
+                .font(.caption).foregroundStyle(.secondary)
+
+            Picker("", selection: $mode) {
+                Text("From the beginning").tag(Mode.beginning)
+                Text("From a marker").tag(Mode.marker)
+                Text("From a time").tag(Mode.time)
+                if session.isRecording { Text("From the live point (now)").tag(Mode.live) }
+            }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+
+            if mode == .marker {
+                if choice.markers.isEmpty {
+                    Text("This recording has no markers yet.").font(.caption).foregroundStyle(.orange)
+                } else {
+                    Picker("Marker", selection: $markerID) {
+                        ForEach(choice.markers) { marker in
+                            Text("\(TimeFormat.timecode(frame: marker.frame, nominalFPS: session.nominalFPS))  \(marker.label)")
+                                .tag(marker.id)
+                        }
+                    }
+                }
+            }
+            if mode == .time {
+                TextField("1:23:45, 1:23.12 or 10:15 AM", text: $timeText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 240)
+            }
+            if !problem.isEmpty {
+                Text(problem).font(.caption).foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                Button("Start", action: start)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(width: 460)
+        .onAppear {
+            markerID = choice.markers.last?.id ?? ""
+        }
+    }
+
+    private func start() {
+        switch mode {
+        case .beginning:
+            onStart(0)
+        case .marker:
+            guard let marker = choice.markers.first(where: { $0.id == markerID }) else {
+                problem = "Choose a marker."
+                return
+            }
+            onStart(marker.frame)
+        case .time:
+            guard let frame = TimeInput.frame(from: timeText, session: session) else {
+                problem = "That time isn't valid. Try 1:23:45, 1:23.12 or 10:15 AM."
+                return
+            }
+            onStart(frame)
+        case .live:
+            onStart(max(session.recordedFrames, session.publishedFrames))
+        }
+    }
+}
+
+/// Next marker counting down (+) and previous marker counting up (−), relative to the playhead.
+struct MarkerCountdown: View {
+    @ObservedObject var model: PlayerModel
+
+    var body: some View {
+        let position = model.positionFrame
+        let fps = model.currentSession?.nominalFPS ?? 30
+        let next = model.markers.first { $0.frame > position }
+        let previous = model.markers.last { $0.frame <= position }
+        HStack(spacing: 18) {
+            if let next {
+                row(marker: next, offset: next.frame - position, fps: fps, title: "Next")
+            }
+            if let previous {
+                row(marker: previous, offset: previous.frame - position, fps: fps, title: "Previous")
+            }
+        }
+        .font(.callout)
+    }
+
+    private func row(marker: Marker, offset: Int, fps: Int, title: String) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(MarkerColor.color(marker.color)).frame(width: 9, height: 9)
+            Text("\(title): \(marker.label)").lineLimit(1)
+            Text(TimeFormat.signedTimecode(frames: offset, nominalFPS: fps))
+                .font(.callout.monospacedDigit().bold())
+                .foregroundStyle(offset > 0 ? Color.green : Color.secondary)
+        }
+        .onTapGesture { model.jump(to: marker) }
+        .help("Click to jump to this marker")
+    }
+}
+
+/// Storage on this Mac: free space, what's downloaded, and how long it can keep going.
+struct InfoPanel: View {
+    @ObservedObject var model: PlayerModel
+    @State private var pendingDelete: PlayerModel.DownloadedRecording?
+
+    var body: some View {
+        let info = model.storage
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Info").font(.headline)
+            Form {
+                CollapsibleSection("Storage", key: "player.storage") {
+                    LabeledContent("Free space") {
+                        Text(info.freeBytes.map { TimeFormat.bytes($0) } ?? "—")
+                    }
+                    LabeledContent(model.folderMode && !model.playingDownloads ? "This recording's folder" : "This recording (downloaded)") {
+                        Text(TimeFormat.bytes(info.recordingBytes))
+                    }
+                    LabeledContent("All downloaded recordings") {
+                        Text(TimeFormat.bytes(info.allDownloadsBytes))
+                    }
+                }
+                CollapsibleSection("Estimate", key: "player.estimate") {
+                    LabeledContent("Data rate") {
+                        Text(info.bytesPerSecond.map { String(format: "%.0f Mbps", $0 * 8 / 1_000_000) } ?? "—")
+                    }
+                    LabeledContent("Room for about") {
+                        Text(info.hoursLeft.map { Self.hoursText($0) } ?? "—")
+                            .foregroundStyle((info.hoursLeft ?? 99) < 5 ? Color.orange : Color.primary)
+                    }
+                    Text("How much more video this Mac can download at this recording's data rate before the drive is full.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                CollapsibleSection("Downloaded recordings", key: "player.downloads") {
+                    if model.downloads.isEmpty {
+                        Text("Nothing downloaded yet").foregroundStyle(.secondary)
+                    }
+                    ForEach(model.downloads) { download in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(download.title).lineLimit(1)
+                                Text(TimeFormat.bytes(download.bytes) + (model.isOpen(download) ? "  ·  playing now" : ""))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) { pendingDelete = download } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Delete this downloaded copy")
+                        }
+                    }
+                    Button("Show in Finder") { model.revealCache() }
+                }
+            }
+            .formStyle(.grouped)
+            Text("Updates every 5 seconds.").font(.caption2).foregroundStyle(.secondary)
+        }
+        .confirmationDialog("Delete this downloaded copy?",
+                            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+                            presenting: pendingDelete) { download in
+            Button("Delete \(TimeFormat.bytes(download.bytes))", role: .destructive) {
+                model.deleteDownload(download)
+                pendingDelete = nil
+            }
+            Button("Cancel", role: .cancel) { pendingDelete = nil }
+        } message: { download in
+            Text("\(download.title) will be removed from this Mac permanently (not moved to the Trash). The original stays on the Recorder, so you can download it again."
+                 + (model.isOpen(download) ? " It's playing now and will be closed." : ""))
+        }
+    }
+
+    private static func hoursText(_ hours: Double) -> String {
+        if hours >= 100 { return "more than 100 hours" }
+        if hours >= 1 { return String(format: "%.1f hours", hours) }
+        return String(format: "%.0f minutes", hours * 60)
     }
 }
