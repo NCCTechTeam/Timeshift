@@ -54,10 +54,12 @@ public struct MonitorBar: View {
                 }
                 HStack(spacing: 8) {
                     Toggle("Mono", isOn: $mono)
+                        .fixedSize()
                         .help("Off: odd channels left, even channels right. On: every channel in both ears.")
                     Button("All on") { onAll(true) }
                     Button("All off") { onAll(false) }
                 }
+                .fixedSize()
                 .controlSize(.small)
             }
             .disabled(!enabled)

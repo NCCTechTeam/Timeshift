@@ -155,82 +155,96 @@ struct PlayerView: View {
 
     // MARK: Top bar
 
+    /// Two rows so nothing is cut off: connection and output on top, the recording below.
     private var topBar: some View {
-        HStack(spacing: 14) {
-            Menu {
-                if model.recorders.isEmpty { Text("No recorders found") }
-                ForEach(model.recorders) { recorder in
-                    Button(recorder.name) { model.connect(to: recorder) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Menu {
+                    if model.recorders.isEmpty { Text("No recorders found") }
+                    ForEach(model.recorders) { recorder in
+                        Button(recorder.name) { model.connect(to: recorder) }
+                    }
+                } label: {
+                    Label("Recorder", systemImage: "antenna.radiowaves.left.and.right")
                 }
-            } label: {
-                Label("Recorder", systemImage: "antenna.radiowaves.left.and.right")
-            }
-            .fixedSize()
-
-            TextField("Address (e.g. 192.168.1.50)", text: $model.manualAddress)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 200)
-                .onSubmit { model.connectManual() }
-            Button("Connect") { model.connectManual() }
-            Button { model.chooseFolder() } label: { Label("Open Folder…", systemImage: "folder") }
-                .help("Play recordings straight from a folder, without the Recorder running")
-            Button { model.openDownloads() } label: { Label("Downloaded", systemImage: "arrow.down.circle") }
-                .help("Play recordings this Player has already downloaded. No Recorder or network needed.")
-
-            Picker("Recording", selection: Binding(get: { model.selectedSessionID ?? "" },
-                                                   set: { if !$0.isEmpty { model.openSession($0) } })) {
-                if model.sessions.isEmpty { Text("None").tag("") }
-                ForEach(model.sessions) { session in
-                    Text(session.displayTitle + (session.has1080Copy ? "  ·  \(session.fullSizeLabel) + 1080" : "")).tag(session.id)
-                }
-            }
-            .frame(maxWidth: 300)
-
-            if let session = model.currentSession, session.has1080Copy, !model.folderMode {
-                Picker("Size", selection: Binding(get: { model.playingSize }, set: { model.setSize($0) })) {
-                    Text(session.fullSizeLabel).tag(PlayerModel.DownloadSize.full)
-                    Text("1080").tag(PlayerModel.DownloadSize.hd1080)
-                }
-                .pickerStyle(.segmented)
                 .fixedSize()
-                .help("Which copy this Player downloads and plays for this recording. Set the usual choice in Settings → Downloads.")
-            } else if model.folderMode, model.playingSize == .hd1080 {
-                Text("1080 copy").font(.caption).foregroundStyle(.secondary)
-            }
 
-            if model.waitingForMarkerSessionID != nil {
-                Button("Start Now…") { model.chooseStartInsteadOfWaiting() }
-                    .help("Stop waiting for the start marker and choose where to start downloading")
-            }
+                TextField("Address (e.g. 192.168.1.50)", text: $model.manualAddress)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 160, idealWidth: 200, maxWidth: 220)
+                    .onSubmit { model.connectManual() }
+                Button("Connect") { model.connectManual() }
+                    .fixedSize()
+                Button { model.chooseFolder() } label: { Label("Open Folder…", systemImage: "folder") }
+                    .fixedSize()
+                    .help("Play recordings straight from a folder, without the Recorder running")
+                Button { model.openDownloads() } label: { Label("Downloaded", systemImage: "arrow.down.circle") }
+                    .fixedSize()
+                    .help("Play recordings this Player has already downloaded. No Recorder or network needed.")
 
-            Button("Change Start…") { model.changeStart() }
-                .disabled(model.folderMode || model.currentSession == nil)
-                .help("Choose where this Player starts downloading this recording")
+                Spacer(minLength: 10)
 
-            if model.newerSessionAvailable {
-                Button("New recording started — switch") { model.openNewestSession() }
-                    .tint(.orange)
-            }
-
-            Spacer()
-
-            Picker("Output", selection: $model.selectedOutputID) {
-                if model.outputDevices.isEmpty { Text("No DeckLink outputs").tag("") }
-                ForEach(model.outputDevices, id: \.identifier) { device in
-                    Text(device.name).tag(device.identifier)
+                Picker("Output", selection: $model.selectedOutputID) {
+                    if model.outputDevices.isEmpty { Text("No DeckLink outputs").tag("") }
+                    ForEach(model.outputDevices, id: \.identifier) { device in
+                        Text(device.name).tag(device.identifier)
+                    }
                 }
-            }
-            .frame(maxWidth: 260)
-            .disabled(model.outputActive)
+                .fixedSize()
+                .disabled(model.outputActive)
 
-            Button(model.outputActive ? "Stop Output" : "Start Output") { model.toggleOutput() }
-                .buttonStyle(.borderedProminent)
-                .tint(model.outputActive ? .red : .accentColor)
-                .disabled(model.outputDevices.isEmpty)
+                Button(model.outputActive ? "Stop Output" : "Start Output") { model.toggleOutput() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(model.outputActive ? .red : .accentColor)
+                    .disabled(model.outputDevices.isEmpty)
+                    .fixedSize()
+            }
+
+            HStack(spacing: 10) {
+                Picker("Recording", selection: Binding(get: { model.selectedSessionID ?? "" },
+                                                       set: { if !$0.isEmpty { model.openSession($0) } })) {
+                    if model.sessions.isEmpty { Text("None").tag("") }
+                    ForEach(model.sessions) { session in
+                        Text(session.displayTitle + (session.has1080Copy ? "  ·  \(session.fullSizeLabel) + 1080" : "")).tag(session.id)
+                    }
+                }
+                .frame(minWidth: 260, maxWidth: 440)
+
+                if let session = model.currentSession, session.has1080Copy, !model.folderMode {
+                    Picker("Size", selection: Binding(get: { model.playingSize }, set: { model.setSize($0) })) {
+                        Text(session.fullSizeLabel).tag(PlayerModel.DownloadSize.full)
+                        Text("1080").tag(PlayerModel.DownloadSize.hd1080)
+                    }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .help("Which copy this Player downloads and plays for this recording. Set the usual choice in Settings → Downloads.")
+                } else if model.folderMode, model.playingSize == .hd1080 {
+                    Text("1080 copy").font(.caption).foregroundStyle(.secondary).fixedSize()
+                }
+
+                if model.waitingForMarkerSessionID != nil {
+                    Button("Start Now…") { model.chooseStartInsteadOfWaiting() }
+                        .fixedSize()
+                        .help("Stop waiting for the start marker and choose where to start downloading")
+                }
+
+                Button("Change Start…") { model.changeStart() }
+                    .fixedSize()
+                    .disabled(model.folderMode || model.currentSession == nil)
+                    .help("Choose where this Player starts downloading this recording")
+
+                if model.newerSessionAvailable {
+                    Button("New recording started — switch") { model.openNewestSession() }
+                        .fixedSize()
+                        .tint(.orange)
+                }
+
+                Spacer(minLength: 0)
+            }
         }
         .padding(.horizontal)
         .padding(.top, 10)
-        .padding(.bottom, 4)
+        .padding(.bottom, 6)
     }
 
     private var statusLine: some View {
@@ -250,41 +264,54 @@ struct PlayerView: View {
 
     // MARK: Readout
 
+    /// Timecode with how far behind live on the right; markers and Go to on their own rows below,
+    /// so each line has the full width and nothing wraps.
     private var timeReadout: some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.timecode(model.positionFrame))
-                    .font(.system(size: 34, weight: .medium, design: .monospaced))
-                Text(model.wallClockText).font(.callout).foregroundStyle(.secondary)
-                MarkerCountdown(model: model)
-                HStack(spacing: 6) {
-                    Button { model.step(-1) } label: { Label("1 frame", systemImage: "chevron.left") }
-                        .help("Back 1 frame (←)")
-                    Button { model.step(1) } label: {
-                        HStack(spacing: 4) { Text("1 frame"); Image(systemName: "chevron.right") }
-                    }
-                    .help("Forward 1 frame (→)")
-                    TextField("Go to: 1:23:45, 1:23.12 (frames) or 10:15 AM", text: $goToText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 280)
-                        .focused($goToFocused)
-                        .onSubmit(goTo)
-                    Button("Go", action: goTo)
-                        .disabled(goToText.trimmingCharacters(in: .whitespaces).isEmpty)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.timecode(model.positionFrame))
+                        .font(.system(size: 34, weight: .medium, design: .monospaced))
+                        .fixedSize()
+                    Text(model.wallClockText).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .controlSize(.small)
-                .disabled(model.currentSession == nil)
-                if !goToMessage.isEmpty {
-                    Text(goToMessage).font(.caption).foregroundStyle(.orange)
+                Spacer(minLength: 8)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(model.behindLiveText)
+                        .font(.system(size: 22, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(model.sessionIsRecording ? Color.primary : Color.secondary)
+                    Text("Recorded \(model.timecode(model.recordedFrames))")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("Downloaded \(model.timecode(model.downloadedFrames))")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
+                .fixedSize()
             }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(model.behindLiveText)
-                    .font(.system(size: 22, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(model.sessionIsRecording ? Color.primary : Color.secondary)
-                Text("Recorded \(model.timecode(model.recordedFrames))  ·  Downloaded \(model.timecode(model.downloadedFrames))")
-                    .font(.caption).foregroundStyle(.secondary)
+            MarkerCountdown(model: model)
+            HStack(spacing: 6) {
+                Button { model.step(-1) } label: { Label("1 frame", systemImage: "chevron.left") }
+                    .fixedSize()
+                    .help("Back 1 frame (←)")
+                Button { model.step(1) } label: {
+                    HStack(spacing: 4) { Text("1 frame"); Image(systemName: "chevron.right") }
+                }
+                .fixedSize()
+                .help("Forward 1 frame (→)")
+                TextField("Go to: 1:23:45, 1:23.12 (frames) or 10:15 AM", text: $goToText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 200, idealWidth: 300, maxWidth: 340)
+                    .focused($goToFocused)
+                    .onSubmit(goTo)
+                Button("Go", action: goTo)
+                    .fixedSize()
+                    .disabled(goToText.trimmingCharacters(in: .whitespaces).isEmpty)
+                Spacer(minLength: 0)
+            }
+            .controlSize(.small)
+            .disabled(model.currentSession == nil)
+            if !goToMessage.isEmpty {
+                Text(goToMessage).font(.caption).foregroundStyle(.orange)
             }
         }
     }
@@ -331,6 +358,7 @@ struct PlayerView: View {
             }
             .fixedSize()
             Button("Go to \(model.jumpMinutes) min behind live") { model.goBehindLive() }
+                .fixedSize()
                 .help("Command-L")
         }
         .controlSize(.large)
@@ -513,6 +541,7 @@ struct MarkerCountdown: View {
         let fps = model.currentSession?.nominalFPS ?? 30
         let next = model.markers.first { $0.frame > position }
         let previous = model.markers.last { $0.frame <= position }
+        // Side by side, each half of the width; a long marker name is shortened, never the time.
         HStack(spacing: 18) {
             if let next {
                 row(marker: next, offset: next.frame - position, fps: fps, title: "Next")
@@ -520,6 +549,7 @@ struct MarkerCountdown: View {
             if let previous {
                 row(marker: previous, offset: previous.frame - position, fps: fps, title: "Previous")
             }
+            Spacer(minLength: 0)
         }
         .font(.callout)
     }
@@ -527,13 +557,18 @@ struct MarkerCountdown: View {
     private func row(marker: Marker, offset: Int, fps: Int, title: String) -> some View {
         HStack(spacing: 6) {
             Circle().fill(MarkerColor.color(marker.color)).frame(width: 9, height: 9)
-            Text("\(title): \(marker.label)").lineLimit(1)
+            Text("\(title): \(marker.label)")
+                .lineLimit(1)
+                .truncationMode(.tail)
             Text(TimeFormat.signedTimecode(frames: offset, nominalFPS: fps))
                 .font(.callout.monospacedDigit().bold())
                 .foregroundStyle(offset > 0 ? Color.green : Color.secondary)
+                .fixedSize()
+                .layoutPriority(1)
         }
+        .contentShape(Rectangle())
         .onTapGesture { model.jump(to: marker) }
-        .help("Click to jump to this marker")
+        .help("\(title) marker: \(marker.label). Click to jump to it.")
     }
 }
 
@@ -589,7 +624,14 @@ struct InfoPanel: View {
                             .help("Delete this downloaded copy")
                         }
                     }
-                    Button("Show in Finder") { model.revealCache() }
+                    HStack {
+                        Button("Clean Up Now") { model.cleanUpDownloads(manual: true) }
+                            .help("Delete recordings older than \(model.keepDays) days and downloaded video outside each recording's start and end")
+                        Button("Show in Finder") { model.revealCache() }
+                    }
+                    if !model.cleanupMessage.isEmpty {
+                        Text(model.cleanupMessage).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .formStyle(.grouped)

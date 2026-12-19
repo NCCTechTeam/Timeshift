@@ -121,6 +121,17 @@ In the Player's **Settings… › Downloads**, choose what happens when a new re
 
 A recording this Player has already started keeps its start; use **Change Start…** to move it. A new recording that starts while one is open still just shows **New recording started — switch**.
 
+To download only part of a recording, also turn on **Stop downloading at a marker** (for example **Sermon end**) and choose how long to keep after it (30 seconds by default). With **Wait for a marker** set to **Walk-in**, a Player downloads just Walk-in to Sermon end.
+
+### Deleting unused video on a Player
+
+Under **Settings… › Downloads › Deleting unused video**, a Player can delete on its own (every hour):
+
+- **Video before the start and after the end** of each downloaded recording, for example what was downloaded before the start was moved later.
+- **Recordings older than** a number of days (28 by default).
+
+**Clean Up Now** in the Player's **Info** runs both straight away. The recording that's open is never deleted, and everything deleted is still on the Recorder.
+
 ## 4K or 1080 downloads
 
 With 4K input, the Recorder also records a smaller **1080 copy** at the same time (turn this off under **Recording** on the Recorder). It's about a third of the 4K data rate, has the same audio and frame numbers, and sits in a `1080` folder inside each recording.

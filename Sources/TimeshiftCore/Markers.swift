@@ -67,6 +67,7 @@ public struct MarkerPreset: Codable, Identifiable, Hashable {
         MarkerPreset(label: "Sermon start", color: "blue"),
         MarkerPreset(label: "Worship", color: "orange"),
         MarkerPreset(label: "Issue", color: "red"),
+        MarkerPreset(label: "Sermon end", color: "blue"),
     ]
 }
 
@@ -251,13 +252,17 @@ public struct MarkerPanel: View {
                         Circle().fill(MarkerColor.color(marker.color)).frame(width: 10, height: 10)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(marker.label).lineLimit(1)
-                            Text(detail(for: marker)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            // Times on one line (never cut off), who added it on the next.
+                            Text(times(for: marker)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                .lineLimit(1).fixedSize()
+                            Text(marker.author).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
                         if let referenceFrame {
                             let offset = marker.frame - referenceFrame
                             Text(TimeFormat.signedTimecode(frames: offset, nominalFPS: nominalFPS))
                                 .font(.callout.monospacedDigit())
+                                .fixedSize()
                                 .foregroundStyle(offset > 0 ? Color.green : (offset < 0 ? Color.secondary : Color.accentColor))
                                 .help(offset > 0 ? "Time until this marker" : "Time since this marker")
                         }
@@ -293,12 +298,12 @@ public struct MarkerPanel: View {
         customLabel = ""
     }
 
-    private func detail(for marker: Marker) -> String {
+    private func times(for marker: Marker) -> String {
         var parts = [TimeFormat.timecode(frame: marker.frame, nominalFPS: nominalFPS)]
         if let session { parts.append(TimeFormat.clock(session.wallClock(forFrame: marker.frame))) }
-        parts.append(marker.author)
         return parts.joined(separator: "  ·  ")
     }
+
 }
 
 /// Edits a marker's name and cue time.

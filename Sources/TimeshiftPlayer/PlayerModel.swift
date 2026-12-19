@@ -270,6 +270,110 @@ final class PlayerModel: ObservableObject {
         return "Waiting for the “\(startMarkerLabel)” marker on \(session.displayTitle)\(before)."
     }
 
+    // MARK: Where a download stops, and cleaning up
+
+    /// Stop downloading a recording at a marker (for example "Sermon end").
+    @Published var stopAtEndMarker = UserDefaults.standard.bool(forKey: "stopAtEndMarker") {
+        didSet {
+            UserDefaults.standard.set(stopAtEndMarker, forKey: "stopAtEndMarker")
+            applyEndMarker()
+        }
+    }
+    @Published var endMarkerLabel = UserDefaults.standard.string(forKey: "endMarkerLabel") ?? "Sermon end" {
+        didSet { UserDefaults.standard.set(endMarkerLabel, forKey: "endMarkerLabel") }
+    }
+    /// How long after the end marker the download continues.
+    @Published var endPostrollSeconds = UserDefaults.standard.object(forKey: "endPostrollSeconds") as? Int ?? 30 {
+        didSet { UserDefaults.standard.set(endPostrollSeconds, forKey: "endPostrollSeconds") }
+    }
+    /// Automatically delete downloaded video before the download start or after its end.
+    @Published var autoDeleteOutsideMarkers = UserDefaults.standard.object(forKey: "autoDeleteOutsideMarkers") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoDeleteOutsideMarkers, forKey: "autoDeleteOutsideMarkers") }
+    }
+    /// Automatically delete downloaded recordings older than `keepDays`.
+    @Published var autoDeleteOldDownloads = UserDefaults.standard.object(forKey: "autoDeleteOldDownloads") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoDeleteOldDownloads, forKey: "autoDeleteOldDownloads") }
+    }
+    @Published var keepDays = UserDefaults.standard.object(forKey: "keepDays") as? Int ?? 28 {
+        didSet { UserDefaults.standard.set(keepDays, forKey: "keepDays") }
+    }
+    /// What the last clean-up did (shown in Info).
+    @Published var cleanupMessage = ""
+    private var lastAutoCleanup = Date.distantPast
+    private var cleaningUp = false
+
+    /// Sets the open recording's end from the end marker, once it exists (and the download has no end yet).
+    private func applyEndMarker() {
+        guard stopAtEndMarker, let mirror = mirror as? SegmentMirror, mirror.endPoint == nil,
+              let session = currentSession else { return }
+        let label = endMarkerLabel.trimmingCharacters(in: .whitespaces)
+        let start = mirror.startPoint
+        guard let marker = markers.filter({ $0.frame > start && $0.label.caseInsensitiveCompare(label) == .orderedSame })
+            .min(by: { $0.frame < $1.frame }) else { return }
+        mirror.setEnd(marker.frame + 1 + Int((Double(endPostrollSeconds) * session.fps).rounded()))
+        if autoDeleteOutsideMarkers { deleteOutside(mirror) }
+    }
+
+    /// Deletes the open recording's downloaded video outside its start and end, off the main thread.
+    private func deleteOutside(_ mirror: SegmentMirror) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let freed = mirror.deleteOutsideRange()
+            guard freed > 0 else { return }
+            DispatchQueue.main.async {
+                self?.cleanupMessage = "Deleted \(TimeFormat.bytes(freed)) of video outside this recording's start and end."
+                self?.lastStorageCheck = .distantPast
+            }
+        }
+    }
+
+    /// Deletes unused downloaded video: whole recordings older than `keepDays`, and video outside each
+    /// recording's start and end. The recording that's open is never deleted. `manual` runs both rules
+    /// whatever the automatic settings are.
+    func cleanUpDownloads(manual: Bool = false) {
+        guard !cleaningUp else { return }
+        let deleteOld = manual || autoDeleteOldDownloads
+        let deleteOutside = manual || autoDeleteOutsideMarkers
+        guard deleteOld || deleteOutside else { return }
+        cleaningUp = true
+        lastAutoCleanup = Date()
+        let cache = cacheRoot
+        let openID = selectedSessionID
+        let openMirror = mirror as? SegmentMirror
+        let cutoff = Date().addingTimeInterval(-Double(max(1, keepDays)) * 86_400)
+        let days = keepDays
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let fm = FileManager.default
+            var removedRecordings = 0
+            var freed: Int64 = 0
+            for (info, folder) in FolderSource.recordings(in: cache) {
+                if info.id == openID {
+                    if deleteOutside, let openMirror { freed += openMirror.deleteOutsideRange() }
+                    continue
+                }
+                if deleteOld && info.startedAt < cutoff {
+                    let size = Self.folderSize(folder)
+                    if (try? fm.removeItem(at: folder)) != nil {
+                        freed += size
+                        removedRecordings += 1
+                    }
+                } else if deleteOutside {
+                    freed += SegmentMirror.deleteOutsideRange(rootFolder: folder)
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cleaningUp = false
+                self.lastStorageCheck = .distantPast
+                if freed > 0 || manual {
+                    var parts: [String] = []
+                    if removedRecordings > 0 { parts.append("\(removedRecordings) recording(s) older than \(days) days") }
+                    parts.append("\(TimeFormat.bytes(freed)) freed")
+                    self.cleanupMessage = "Cleaned up \(TimeFormat.clock(Date())): " + parts.joined(separator: ", ") + "."
+                }
+            }
+        }
+    }
+
     // MARK: Download size (4K or the 1080 copy)
 
     /// Which copy this Player downloads. "full" is the recording's own size (4K); "1080" the smaller copy.
@@ -530,6 +634,7 @@ final class PlayerModel: ObservableObject {
         if choice.changing, let mirror = mirror as? SegmentMirror, choice.session.id == selectedSessionID {
             mirror.setStart(frame)
             seek(to: frame)
+            if autoDeleteOutsideMarkers { deleteOutside(mirror) }
         } else {
             openSession(choice.session, client: client, startFrame: frame)
         }
@@ -557,6 +662,7 @@ final class PlayerModel: ObservableObject {
                                    rendition: size.rendition)
         playingSize = size
         mirror.start()
+        if autoDeleteOutsideMarkers { deleteOutside(mirror) }
         let engine = PlaybackEngine(session: hdOutput ?? session, mirror: mirror, preview: preview)
         engine.start(at: startFrame)
         let markerSync = MarkerSync(client: client, sessionID: session.id, cacheFolder: mirror.rootFolder)
@@ -866,7 +972,10 @@ final class PlayerModel: ObservableObject {
     private func refreshMarkers() {
         guard let markerSync else { return }   // folder mode refreshes in refreshCaptions
         let snapshot = markerSync.snapshot
-        if snapshot.markers != markers { markers = snapshot.markers }
+        if snapshot.markers != markers {
+            markers = snapshot.markers
+            applyEndMarker()
+        }
         if snapshot.presets != presets { presets = snapshot.presets }
         if snapshot.unsent != unsentMarkerChanges { unsentMarkerChanges = snapshot.unsent }
     }
@@ -1156,6 +1265,8 @@ final class PlayerModel: ObservableObject {
     private func tick() {
         monitorLevels = audioMonitor.takeLevels()
         refreshStorageIfNeeded()
+        // Automatic clean-up: shortly after launch, then every hour.
+        if Date().timeIntervalSince(lastAutoCleanup) > 3600 { cleanUpDownloads() }
         guard let engine, let mirror else {
             statusText = client == nil ? "" : (waitingForMarkerText ?? "Choose a recording.")
             return

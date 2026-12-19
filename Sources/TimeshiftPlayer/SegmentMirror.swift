@@ -22,6 +22,8 @@ final class SegmentMirror {
     private var run: [SegmentInfo] = []
     /// Where this Player starts downloading (and playing). Earlier video is skipped.
     private var startFrame: Int
+    /// Where downloading stops (the first frame not wanted), e.g. after an end marker. nil follows the recording to its end.
+    private var endFrame: Int?
     private var lastError: String?
     private var task: Task<Void, Never>?
 
@@ -34,6 +36,7 @@ final class SegmentMirror {
         self.rendition = rendition
         self.folder = rendition.map { root.appendingPathComponent($0, isDirectory: true) } ?? root
         self.startFrame = max(0, startFrame)
+        self.endFrame = SegmentMirror.savedEnd(rootFolder: root)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // Mark cache folders so they're recognized as downloaded copies.
         FileManager.default.createFile(atPath: cacheRoot.appendingPathComponent(FolderSource.cacheMarker).path, contents: Data())
@@ -57,11 +60,13 @@ final class SegmentMirror {
     var snapshot: Snapshot {
         lock.withLock {
             let first = run.first?.startFrame ?? startFrame
-            let wanted = remote.filter { $0.endFrame > startFrame }.count
+            let wanted = remote.filter { isWanted($0) }.count
+            // With an end point, the download is complete once it gets there.
+            let remoteEnd = remote.last(where: { isWanted($0) })?.endFrame ?? remote.last?.endFrame ?? 0
             return Snapshot(session: session,
                             localStartFrame: max(first, startFrame),
                             localFrames: run.last?.endFrame ?? startFrame,
-                            remoteFrames: max(remote.last?.endFrame ?? 0, run.last?.endFrame ?? 0),
+                            remoteFrames: max(endFrame == nil ? remote.last?.endFrame ?? 0 : remoteEnd, run.last?.endFrame ?? 0),
                             localSegments: run.count,
                             remoteSegments: max(wanted, run.count),
                             error: lastError)
@@ -121,6 +126,62 @@ final class SegmentMirror {
         lock.withLock { lastError = message }
     }
 
+    /// True for segments between the download start and end (call with the lock held).
+    private func isWanted(_ segment: SegmentInfo) -> Bool {
+        segment.endFrame > startFrame && segment.startFrame < (endFrame ?? .max)
+    }
+
+    /// The download's end point, if one is set.
+    var endPoint: Int? { lock.withLock { endFrame } }
+    var startPoint: Int { lock.withLock { startFrame } }
+
+    /// Stops downloading at `frame` (nil: follow the recording to its end). Saved for this recording.
+    func setEnd(_ frame: Int?) {
+        lock.withLock {
+            endFrame = frame.map { max(0, $0) }
+            rebuildRun()
+        }
+        SegmentMirror.saveEnd(lock.withLock { endFrame }, rootFolder: rootFolder)
+    }
+
+    /// Deletes downloaded segments outside the start and end points. Returns the bytes freed.
+    @discardableResult
+    func deleteOutsideRange() -> Int64 {
+        let unwanted: [SegmentInfo] = lock.withLock {
+            let list = downloaded.values.filter { !isWanted($0) }
+            for segment in list { downloaded.removeValue(forKey: segment.index) }
+            rebuildRun()
+            return list
+        }
+        var freed: Int64 = 0
+        for segment in unwanted where (try? FileManager.default.removeItem(at: url(for: segment))) != nil {
+            freed += segment.byteCount
+        }
+        if !unwanted.isEmpty { saveLocalIndex() }
+        return freed
+    }
+
+    /// The same for a downloaded recording that isn't open: uses its saved start and end points,
+    /// in the full-size folder and the 1080 folder. Returns the bytes freed.
+    static func deleteOutsideRange(rootFolder: URL) -> Int64 {
+        let start = savedStart(rootFolder: rootFolder) ?? 0
+        let end = savedEnd(rootFolder: rootFolder) ?? .max
+        let fm = FileManager.default
+        var freed: Int64 = 0
+        for folder in [rootFolder, rootFolder.appendingPathComponent(Timeshift.hd1080Rendition, isDirectory: true)] {
+            let indexURL = folder.appendingPathComponent("segments.json")
+            guard let data = try? Data(contentsOf: indexURL),
+                  let list = try? Timeshift.jsonDecoder.decode([SegmentInfo].self, from: data) else { continue }
+            let keep = list.filter { $0.endFrame > start && $0.startFrame < end }
+            guard keep.count < list.count else { continue }
+            for segment in list where segment.hasSafeFileName && !(segment.endFrame > start && segment.startFrame < end) {
+                if (try? fm.removeItem(at: folder.appendingPathComponent(segment.fileName))) != nil { freed += segment.byteCount }
+            }
+            if let data = try? Timeshift.jsonEncoder.encode(keep) { try? data.write(to: indexURL, options: .atomic) }
+        }
+        return freed
+    }
+
     /// Recomputes the playable run (call with the lock held).
     private func rebuildRun() {
         let sorted = downloaded.values.sorted { $0.index < $1.index }
@@ -135,7 +196,7 @@ final class SegmentMirror {
         }
         var list = [first]
         var nextIndex = first.index + 1
-        while let next = downloaded[nextIndex] {
+        while let next = downloaded[nextIndex], next.startFrame < (endFrame ?? .max) {
             list.append(next)
             nextIndex += 1
         }
@@ -154,7 +215,7 @@ final class SegmentMirror {
     /// The next segment to fetch: the first one at or after the start that isn't on disk yet.
     private func nextToDownload() -> SegmentInfo? {
         lock.withLock {
-            remote.first { $0.endFrame > startFrame && downloaded[$0.index] == nil }
+            remote.first { isWanted($0) && downloaded[$0.index] == nil }
         }
     }
 
@@ -212,10 +273,29 @@ final class SegmentMirror {
 
     /// The download start saved for this recording on this Player, if any.
     static func savedStart(cacheRoot: URL, sessionID: String) -> Int? {
-        let url = cacheRoot.appendingPathComponent(sessionID, isDirectory: true).appendingPathComponent("start.json")
-        guard let data = try? Data(contentsOf: url),
+        savedStart(rootFolder: cacheRoot.appendingPathComponent(sessionID, isDirectory: true))
+    }
+
+    static func savedStart(rootFolder: URL) -> Int? {
+        guard let data = try? Data(contentsOf: rootFolder.appendingPathComponent("start.json")),
               let value = try? JSONDecoder().decode([String: Int].self, from: data) else { return nil }
         return value["startFrame"]
+    }
+
+    /// The download end saved for this recording on this Player, if any.
+    static func savedEnd(rootFolder: URL) -> Int? {
+        guard let data = try? Data(contentsOf: rootFolder.appendingPathComponent("end.json")),
+              let value = try? JSONDecoder().decode([String: Int].self, from: data) else { return nil }
+        return value["endFrame"]
+    }
+
+    private static func saveEnd(_ frame: Int?, rootFolder: URL) {
+        let url = rootFolder.appendingPathComponent("end.json")
+        guard let frame else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        if let data = try? JSONEncoder().encode(["endFrame": frame]) { try? data.write(to: url, options: .atomic) }
     }
 
     private func saveStart() {
@@ -237,7 +317,7 @@ final class SegmentMirror {
         if let first = sorted.first(where: { $0.endFrame > startFrame }) {
             var list = [first]
             var nextIndex = first.index + 1
-            while let next = downloaded[nextIndex] { list.append(next); nextIndex += 1 }
+            while let next = downloaded[nextIndex], next.startFrame < (endFrame ?? .max) { list.append(next); nextIndex += 1 }
             run = list
         }
     }

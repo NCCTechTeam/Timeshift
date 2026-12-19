@@ -211,7 +211,7 @@ struct PlayerSettingsView: View {
             UpdateSettingsView(updater: updater)
                 .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
         }
-        .frame(width: 560, height: 560)
+        .frame(width: 560, height: 640)
     }
 
     private var downloadsTab: some View {
@@ -241,6 +241,33 @@ struct PlayerSettingsView: View {
                     Text("Recordings this Player has already started keep their start. Change it with Change Start….")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+                Section("Where downloads stop") {
+                    Toggle("Stop downloading at a marker", isOn: $model.stopAtEndMarker)
+                    if model.stopAtEndMarker {
+                        Picker("Marker", selection: $model.endMarkerLabel) {
+                            ForEach(markerChoices(including: model.endMarkerLabel), id: \.self) { label in
+                                Text(label).tag(label)
+                            }
+                        }
+                        Stepper(value: $model.endPostrollSeconds, in: 0...600, step: 5) {
+                            LabeledContent("Keep after the marker") {
+                                Text(model.endPostrollSeconds == 0 ? "Stop at the marker" : "\(model.endPostrollSeconds) s")
+                            }
+                        }
+                        Text("Once this marker is added after the download's start, nothing past it (plus the time above) is downloaded. Until then, the download follows the recording.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                Section("Deleting unused video") {
+                    Toggle("Delete downloaded video before the start and after the end", isOn: $model.autoDeleteOutsideMarkers)
+                    Toggle("Delete downloaded recordings older than", isOn: $model.autoDeleteOldDownloads)
+                    Stepper(value: $model.keepDays, in: 1...365) {
+                        LabeledContent("Keep for") { Text("\(model.keepDays) days") }
+                    }
+                    .disabled(!model.autoDeleteOldDownloads)
+                    Text("Runs on its own every hour, and with Clean Up Now in Info. The recording that's open is never deleted. Deleted video stays on the Recorder, so it can be downloaded again.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 Section("Download size for this venue") {
                     Picker("Download", selection: $model.defaultDownloadSize) {
                         ForEach(PlayerModel.DownloadSize.allCases) { size in
@@ -260,9 +287,11 @@ struct PlayerSettingsView: View {
     }
 
     /// The Recorder's preset markers, plus the saved choice if it isn't one of them.
-    private var startMarkerChoices: [String] {
+    private var startMarkerChoices: [String] { markerChoices(including: model.startMarkerLabel) }
+
+    private func markerChoices(including saved: String) -> [String] {
         var labels: [String] = []
-        for label in model.presets.map(\.label) + [model.startMarkerLabel]
+        for label in model.presets.map(\.label) + [saved]
         where !labels.contains(where: { $0.caseInsensitiveCompare(label) == .orderedSame }) {
             labels.append(label)
         }

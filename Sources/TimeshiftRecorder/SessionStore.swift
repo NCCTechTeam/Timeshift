@@ -481,6 +481,16 @@ final class SessionStore {
                 }
             }
             presets = decoded
+            // One-time addition in v0.8: a "Sermon end" preset, unless one with that name already exists.
+            // Added at the end so existing presets keep their numbers (keys 1–9 and Companion use them).
+            let sermonEndKey = "presetsAddedSermonEnd"
+            if !UserDefaults.standard.bool(forKey: sermonEndKey) {
+                UserDefaults.standard.set(true, forKey: sermonEndKey)
+                if !presets.contains(where: { $0.label.caseInsensitiveCompare("Sermon end") == .orderedSame }) {
+                    presets.append(MarkerPreset(label: "Sermon end", color: "blue"))
+                    persistPresets()
+                }
+            }
         } else {
             presets = MarkerPreset.defaults
             persistPresets()
