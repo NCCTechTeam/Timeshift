@@ -156,6 +156,8 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     private var server: HTTPServer?
     private let recordingLock = NSLock()
     private var active: ActiveRecording?
+    /// Copies frames off the capture card before encoding (used only on the capture thread).
+    private let frameCopier = FrameCopier()
     private var currentFormat: DLVideoFormat?
     /// Height of the current input (0 with no input), for the free-space estimate.
     private var formatHeight: Int { recordingLock.withLock { currentFormat?.height ?? 0 } }
@@ -285,10 +287,10 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
 
         recordingLock.lock()
         if let active {
-            if active.encoder.framesInFlight > 45 {
-                // The encoder can't keep up; drop rather than stall the capture card.
-                active.droppedFrames += 1
-            } else {
+            // The card reuses its buffers, so the encoder must get a copy the app owns.
+            // Encoding the card's buffer directly caused ghosting when the encoder fell behind.
+            let ownedFrame = active.encoder.framesInFlight > 45 ? nil : frameCopier.copy(pixelBuffer)
+            if let pixelBuffer = ownedFrame {
                 let audioData = Self.packAudio(audio, sampleFrames: sampleFrames, sourceChannels: audioChannels,
                                                channels: active.audioChannels, bytesPerSample: active.audioBytesPerSample)
                 let frame = CapturedFrame(frameIndex: active.nextFrameIndex, audio: audioData,
@@ -312,6 +314,9 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
                     }
                 }
                 active.encoder.encode(pixelBuffer, frame: frame, forceKeyFrame: forceKey)
+            } else {
+                // The encoder can't keep up (or no buffer was free); drop rather than stall the capture card.
+                active.droppedFrames += 1
             }
         }
         recordingLock.unlock()
