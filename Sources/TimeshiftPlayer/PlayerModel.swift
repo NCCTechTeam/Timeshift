@@ -164,6 +164,32 @@ final class PlayerModel: ObservableObject {
         }
     }
     @Published var companionControlStatus = ""
+
+    /// Shares the audio being played with Live Captions on this Mac (port 8762, this Mac only).
+    @Published var shareAudioWithLiveCaptions = UserDefaults.standard.object(forKey: "shareAudioWithLiveCaptions") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(shareAudioWithLiveCaptions, forKey: "shareAudioWithLiveCaptions")
+            updateCaptionAudio()
+        }
+    }
+    @Published var captionAudioStatus = ""
+    let captionAudio = CaptionAudioServer()
+
+    private func updateCaptionAudio() {
+        if shareAudioWithLiveCaptions {
+            captionAudio.onStatusChange = { [weak self] status in
+                DispatchQueue.main.async { self?.captionAudioStatus = status }
+            }
+            do {
+                try captionAudio.start()
+            } catch {
+                captionAudioStatus = "Couldn't share audio: \(error.localizedDescription)"
+            }
+        } else {
+            captionAudio.stop()
+            captionAudioStatus = "Off."
+        }
+    }
     private lazy var controlServer: PlayerControlServer = {
         let server = PlayerControlServer(model: self)
         server.onStatusChange = { [weak self] status in
@@ -499,6 +525,7 @@ final class PlayerModel: ObservableObject {
                                           perform: { [weak self] in self?.performShortcut($0) ?? false },
                                           onChord: { [weak self] channel in self?.toggleMonitorChannel(channel - 1) })
         updateControlServer()
+        updateCaptionAudio()
     }
 
     // MARK: Connection
@@ -672,7 +699,11 @@ final class PlayerModel: ObservableObject {
         captionSync.start()
         self.captionSync = captionSync
         let monitor = audioMonitor
-        engine.onAudio = { [weak monitor] audio in monitor?.push(audio) }
+        let captionAudio = self.captionAudio
+        engine.onAudio = { [weak monitor] audio in
+            monitor?.push(audio)
+            captionAudio.push(audio)
+        }
         engine.setCaptionStyle(captionStyle)
         engine.setBurnIn(burnInCaptions)
         engine.setCaptions(captionSync.snapshot.captions)
@@ -744,7 +775,11 @@ final class PlayerModel: ObservableObject {
         let engine = PlaybackEngine(session: outputSession ?? session, mirror: source, preview: preview)
         engine.start(at: 0)
         let monitor = audioMonitor
-        engine.onAudio = { [weak monitor] audio in monitor?.push(audio) }
+        let captionAudio = self.captionAudio
+        engine.onAudio = { [weak monitor] audio in
+            monitor?.push(audio)
+            captionAudio.push(audio)
+        }
         engine.setCaptionStyle(captionStyle)
         engine.setBurnIn(burnInCaptions)
         let annotations = FolderAnnotations(folder: folder)

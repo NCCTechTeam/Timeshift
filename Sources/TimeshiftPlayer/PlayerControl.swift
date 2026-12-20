@@ -310,6 +310,14 @@ struct PlayerSettingsView: View {
                     Text("Actions need the header X-Timeshift-Client. /api/status works without it. See the README for the list of actions.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+                Section("Live Captions") {
+                    Toggle("Let Live Captions on this Mac hear what the Player plays", isOn: $model.shareAudioWithLiveCaptions)
+                    if !model.captionAudioStatus.isEmpty {
+                        Text(model.captionAudioStatus).font(.callout).foregroundStyle(.secondary)
+                    }
+                    Text("In Live Captions, choose the input “Timeshift Player (this Mac)” and the channel to caption. It hears exactly what's going out, while playing. Only apps on this Mac can connect (port \(String(CaptionAudioServer.port))).")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 Section("Companion module") {
                     if let module = CompanionModule.bundled {
                         LabeledContent("Timeshift module") {

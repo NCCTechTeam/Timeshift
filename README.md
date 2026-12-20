@@ -193,6 +193,10 @@ http://RECORDER-IP:8765/api/markers/add?preset=Song&offset=-5
 
 `GET http://RECORDER-IP:8765/api/status` returns whether it's recording, the elapsed time, the recording name, the input format, free space and how many Players are connected. Starting and stopping recording can't be done from Companion, on purpose.
 
+### Captioning the replay with Live Captions
+
+If Live Captions runs on the same Mac as the Player, it can caption what the Player is playing out. In Live Captions, choose the input **Timeshift Player (this Mac)** and the channel the speech is on. The Player shares its audio only with apps on the same Mac (port 8762). Turn this off under **Settings… › Companion › Live Captions**. Nothing is sent while paused.
+
 ### Companion module
 
 The Player includes a Timeshift module for Companion. In the Player's **Settings… › Companion**, click **Save Companion Module…**, then in Companion go to **Modules**, choose **Import module package** and pick the saved `.tgz` file. You can also use Companion's Generic HTTP module with the requests below.
