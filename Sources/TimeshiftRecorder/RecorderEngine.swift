@@ -120,6 +120,20 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         didSet { UserDefaults.standard.set(recordingName, forKey: "recordingName") }
     }
 
+    // Live captioning of the recording in progress (see LiveCaptioner.swift)
+    /// The SDI channel the speech is on, 1–8.
+    @Published var captionChannel: Int = RecorderEngine.savedChoice("captionChannel", allowed: Array(1...8), default: 1) {
+        didSet { UserDefaults.standard.set(captionChannel, forKey: "captionChannel") }
+    }
+    @Published var captionLanguage: String = UserDefaults.standard.string(forKey: "captionLanguage") ?? "en-US" {
+        didSet { UserDefaults.standard.set(captionLanguage, forKey: "captionLanguage") }
+    }
+    /// True from Start Captioning until it's stopped, including while the speech model loads.
+    @Published var isCaptioning = false
+    @Published var captionStatus = ""
+    /// Captions added by the current (or last) captioning run.
+    @Published var liveCaptionCount = 0
+
     // Audio monitoring of the incoming SDI (local only; doesn't affect the recording)
     let audioMonitor = AudioMonitor()
     @Published var monitorMuted: [Bool] = (UserDefaults.standard.array(forKey: "monitorMuted") as? [Bool])
@@ -156,6 +170,8 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     private var server: HTTPServer?
     private let recordingLock = NSLock()
     private var active: ActiveRecording?
+    /// Live captioning of the recording in progress. Guarded by `recordingLock`, like `active`.
+    private var captioner: LiveCaptioner?
     /// Copies frames off the capture card before encoding (used only on the capture thread).
     private let frameCopier = FrameCopier()
     private var currentFormat: DLVideoFormat?
@@ -296,6 +312,9 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
                 let frame = CapturedFrame(frameIndex: active.nextFrameIndex, audio: audioData,
                                           audioSampleFrames: audioData.isEmpty ? 0 : sampleFrames)
                 let forceKey = active.nextFrameIndex % active.framesPerSegment == 0
+                // Captioning hears exactly the frames that are recorded, so its timing matches the recording.
+                captioner?.push(audio, sampleFrames: sampleFrames, channels: audioChannels,
+                                frameIndex: active.nextFrameIndex)
                 active.nextFrameIndex += 1
                 if let small = active.small {
                     Downscaler.tagRec709IfUntagged(pixelBuffer)
@@ -483,6 +502,7 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
     }
 
     func stopRecording() {
+        stopCaptioning()
         recordingLock.lock()
         let finished = active
         active = nil
@@ -540,6 +560,107 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         sessions = store.allSessions()
         if let message { statusMessage = message }
         if autoTrimEnabled { autoTrim(id) }
+    }
+
+    // MARK: Live captioning
+
+    /// Starts captioning the recording in progress. Returns a message if it can't start.
+    @discardableResult
+    func startCaptioning() -> String? {
+        guard LiveCaptioner.isSupported else {
+            captionStatus = LiveCaptioner.unsupportedReason
+            return captionStatus
+        }
+        guard !isCaptioning else { return nil }
+        guard isRecording, let id = recordingID, let session = store.session(id) else {
+            captionStatus = "Start recording first. Captions are added to the recording in progress."
+            return captionStatus
+        }
+        let channel = captionChannel
+        let captioner = LiveCaptioner(store: store, sessionID: id, fps: session.fps, channel: channel - 1)
+        captioner.onStarted = { [weak self, weak captioner] frame in
+            guard let self, let captioner, self.isCurrentCaptioner(captioner) else { return }
+            // The first frame the speech engine hears: line an SRT's 00:00:00 up with this marker.
+            self.addRecordingMarker("Captions start", sessionID: id, frame: frame)
+            self.captionStatus = "Captioning SDI channel \(channel)"
+        }
+        captioner.onCaptionCount = { [weak self, weak captioner] count in
+            guard let self, let captioner, self.isCurrentCaptioner(captioner) else { return }
+            self.liveCaptionCount = count
+        }
+        captioner.onFailed = { [weak self, weak captioner] message in
+            guard let self, let captioner, self.isCurrentCaptioner(captioner) else { return }
+            self.finishCaptioning(captioner, message: "Captioning stopped: \(message)")
+        }
+        recordingLock.withLock { self.captioner = captioner }
+        isCaptioning = true
+        liveCaptionCount = 0
+        captionStatus = "Starting…"
+        let language = captionLanguage
+        Task { @MainActor [weak self] in
+            do {
+                try await captioner.start(languageID: language) { message in
+                    guard let self, self.isCurrentCaptioner(captioner) else { return }
+                    self.captionStatus = message
+                }
+            } catch {
+                guard let self, self.isCurrentCaptioner(captioner) else { return }
+                self.finishCaptioning(captioner, message: "Couldn't start captioning: \(error.localizedDescription)")
+            }
+        }
+        return nil
+    }
+
+    func stopCaptioning() {
+        let current = recordingLock.withLock { () -> LiveCaptioner? in
+            let running = captioner
+            captioner = nil
+            return running
+        }
+        guard let current else { return }
+        finishCaptioning(current, message: nil)
+    }
+
+    func toggleCaptioning() {
+        if isCaptioning { stopCaptioning() } else { startCaptioning() }
+    }
+
+    private func isCurrentCaptioner(_ candidate: LiveCaptioner) -> Bool {
+        recordingLock.withLock { captioner === candidate }
+    }
+
+    /// Stops a captioning run and waits (off the main thread) for its last words to be written.
+    private func finishCaptioning(_ finished: LiveCaptioner, message: String?) {
+        recordingLock.withLock { if captioner === finished { captioner = nil } }
+        isCaptioning = false
+        captionStatus = message ?? "Finishing the last captions…"
+        Task { @MainActor [weak self] in
+            let count = await finished.stop()
+            guard let self, !self.isCaptioning else { return }
+            self.liveCaptionCount = count
+            if message == nil {
+                self.captionStatus = count == 1 ? "Stopped. 1 caption added." : "Stopped. \(count) captions added."
+            }
+        }
+    }
+
+    /// Companion: /api/captioning/start, /stop or /toggle. Returns a problem to report, or nil if it worked.
+    func captioningAction(_ action: String) -> String? {
+        switch action {
+        case "start":
+            return startCaptioning()
+        case "stop":
+            stopCaptioning()
+            return nil
+        case "toggle":
+            if isCaptioning {
+                stopCaptioning()
+                return nil
+            }
+            return startCaptioning()
+        default:
+            return "Unknown action"
+        }
     }
 
     // MARK: Trimming
@@ -779,6 +900,25 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
                 let status: ControlStatus? = DispatchQueue.main.sync { self?.controlStatus() }
                 return status.map { HTTPResponse.encode($0) } ?? .error(503, "Not available")
             }
+            // Start or stop live captioning (Companion). Like other changes, it needs the X-Timeshift-Client
+            // header, so a web page open on some computer on the network can't do it.
+            if request.pathComponents.count == 3, request.pathComponents[0] == "api",
+               request.pathComponents[1] == "captioning" {
+                guard !(request.clientName ?? "").isEmpty else {
+                    return .error(403, "Send the X-Timeshift-Client header")
+                }
+                let action = request.pathComponents[2]
+                let outcome: (problem: String?, status: ControlStatus)? = DispatchQueue.main.sync {
+                    guard let self else { return nil }
+                    let problem = self.captioningAction(action)
+                    return (problem, self.controlStatus())
+                }
+                guard let outcome else { return .error(503, "Not available") }
+                if let problem = outcome.problem {
+                    return .error(problem == "Unknown action" ? 404 : 409, problem)
+                }
+                return HTTPResponse.encode(outcome.status)
+            }
             return store.handle(request)
         }
         server.onStatusChange = { [weak self] status in
@@ -808,6 +948,12 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
         let currentSize: String
         let freeSpace: String
         let playersConnected: Int
+        /// Live captioning is on (including while the speech model loads).
+        let captioning: Bool
+        /// False on Macs that can't caption (before macOS 26).
+        let captioningAvailable: Bool
+        let captionStatus: String
+        let captionsAdded: Int
     }
 
     func controlStatus() -> ControlStatus {
@@ -820,7 +966,9 @@ final class RecorderEngine: NSObject, ObservableObject, DLCaptureDelegate {
                              elapsedSeconds: Int(elapsed),
                              hasSignal: hasSignal, input: formatText, droppedFrames: droppedFrames,
                              segments: segmentsWritten, currentSize: currentSizeText, freeSpace: freeSpaceText,
-                             playersConnected: networkClients.count)
+                             playersConnected: networkClients.count,
+                             captioning: isCaptioning, captioningAvailable: LiveCaptioner.isSupported,
+                             captionStatus: captionStatus, captionsAdded: liveCaptionCount)
     }
 
     // MARK: Periodic UI update

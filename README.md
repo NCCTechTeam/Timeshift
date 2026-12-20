@@ -7,7 +7,7 @@ Two Mac apps for time-shifted 4K SDI playback, made by North Coast Church. They 
 
 ## Requirements
 
-- An Apple Silicon Mac running macOS 13 or later.
+- An Apple Silicon Mac running macOS 13 or later. Live captioning on the Recorder needs macOS 26 (everything else works on 13 and later).
 - Blackmagic Desktop Video installed on every Mac that captures or plays out.
 - A 4K-capable DeckLink or UltraStudio device, such as an UltraStudio 4K Mini or a DeckLink 8K Pro, on the Recorder and on any Player with SDI output. A Player can also run with only the on-screen preview.
 
@@ -170,7 +170,7 @@ Markers and presets are stored on the Recorder and appear on every Player within
 - **Offline:** If a Player can't reach the Recorder, its marker changes are kept and sent when the connection returns.
 - **Export:** Exporting a recording also writes `name.markers.csv` (a list for people) and `name.markers.edl`. To use the EDL in DaVinci Resolve, choose Timeline › Import › Timeline Markers from EDL.
 
-The Recorder adds a dark gray **Recording started** marker at the first frame of every recording and a **Recording ended** marker at the last.
+The Recorder adds a dark gray **Recording started** marker at the first frame of every recording and a **Recording ended** marker at the last. When live captioning starts, it adds a **Captions start** marker too.
 
 ### Controlling the Recorder with Bitfocus Companion
 
@@ -191,7 +191,17 @@ http://RECORDER-IP:8765/api/markers/add?preset=Song&offset=-5
 
 #### Recorder status (for button feedback)
 
-`GET http://RECORDER-IP:8765/api/status` returns whether it's recording, the elapsed time, the recording name, the input format, free space and how many Players are connected. Starting and stopping recording can't be done from Companion, on purpose.
+`GET http://RECORDER-IP:8765/api/status` returns whether it's recording, the elapsed time, the recording name, the input format, free space, how many Players are connected, and whether live captioning is on (`captioning`, `captionStatus`, `captionsAdded`). Starting and stopping recording can't be done from Companion, on purpose.
+
+#### Recorder live captioning
+
+```
+http://RECORDER-IP:8765/api/captioning/start
+http://RECORDER-IP:8765/api/captioning/stop
+http://RECORDER-IP:8765/api/captioning/toggle
+```
+
+These need the header `X-Timeshift-Client` with any value, such as `Companion` (the Timeshift Companion module sends it). They answer with the status above. Starting only works while a recording is in progress; otherwise the answer is an error saying so. These never start or stop recording.
 
 ### Captioning the replay with Live Captions
 
@@ -220,11 +230,15 @@ http://PLAYER-IP:8764/api/transport/behind-live?minutes=5
 http://PLAYER-IP:8764/api/transport/start
 http://PLAYER-IP:8764/api/captions/burn-in/toggle      (also /on and /off)
 http://PLAYER-IP:8764/api/captions/key/toggle          (also /on and /off)
+http://PLAYER-IP:8764/api/markers/add?preset=Sermon%20start
+http://PLAYER-IP:8764/api/markers/add?label=Altar%20call&color=orange&offset=-5
 ```
 
 - `marker?name=` goes to the next marker with that name after the playhead, or the latest one before it if there's none ahead.
 - `goto?time=` takes the same times as the Go to field: `1:23:45`, `1:23.12` (with frames) or `10:15 AM`.
 - `behind-live` with no `minutes` uses the Player's own setting.
+
+Markers added from the Player go at its playhead (plus `offset` seconds) and are passed on to the Recorder like any marker added on the Player. `preset` takes a preset name, number or id. `GET http://PLAYER-IP:8764/api/presets` (no header needed) lists the presets.
 
 `GET http://PLAYER-IP:8764/api/status` (no header needed) returns: whether it's playing, the timecode, how far behind live, the next and previous markers with a countdown such as `+0:01:23`, whether captions are on, and the caption showing. Every action also answers with this status. Use it with Companion's JSON feedback to light buttons or show the countdown.
 
@@ -258,7 +272,7 @@ Both apps have 8 channel meters with a monitor. The Recorder's is under its prev
 
 Captions are a track on the recording. Like markers, they're stored on the Recorder and shared with every Player. They're edited in the Player's **Captions** tab.
 
-- **Import SRT:** Choose what the SRT's 00:00:00 lines up with: the start of the recording, the playhead, or a time of day (for example, when Live Captions started). You can also shift everything by a number of seconds.
+- **Import SRT:** Choose what the SRT's 00:00:00 lines up with: the start of the recording, the playhead, a time of day (for example, when Live Captions started) or the **Captions start** marker. You can also shift everything by a number of seconds. With **Replace existing captions** on, the captions already on the recording are removed, including any the Recorder is adding live.
 - **Live editing:**
   - Click a caption's text to change it.
   - The ⇥ and ⇤ buttons set its start or end to the playhead.
@@ -266,7 +280,16 @@ Captions are a track on the recording. Like markers, they're stored on the Recor
   - Shift all captions by half a second at a time.
   - Edits reach every Player within about a second, so you can fix captions before that part plays out.
 - **Export SRT** saves the corrected captions.
-- **Preview:** The Player's preview always shows the current caption.
+- **Preview:** The Player's preview shows the current caption, drawn on the screen only. Click **Preview CC** at the top left of the preview to hide or show it. This never changes what goes out the DeckLink: captions are on air only when **Burn captions in** or key and fill is turned on.
+
+### Live captioning on the Recorder
+
+The Recorder can caption the recording itself as people speak, using the speech engine built into macOS 26. It runs on the Mac, so nothing is sent over the internet. The first time, macOS downloads the speech model.
+
+- In the Recorder's **Captions** section, choose the SDI channel the speech is on and the language, then press **Start Captioning** while recording. Companion can start and stop it too (see above). Stopping the recording stops captioning.
+- Each finished phrase becomes a caption on the recording, timed to when the words were spoken rather than when they were recognized. Players get new captions within about a second, so a Player a few minutes behind live has them well before that part plays. They can be edited on a Player like any other caption.
+- A **Captions start** marker goes at the first frame the speech engine hears. To line up an SRT that started at the same moment (for example, Live Captions started from the same Companion button), import it with **The “Captions start” marker** as its 00:00:00.
+- On a Mac mini M4, captioning uses about half of one CPU core.
 
 ### Caption outputs
 

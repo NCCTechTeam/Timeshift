@@ -233,6 +233,42 @@ struct RecorderView: View {
                 }
             }
 
+            CollapsibleSection("Captions", key: "captions") {
+                if LiveCaptioner.isSupported {
+                    Picker("Speech is on", selection: $engine.captionChannel) {
+                        ForEach(1...8, id: \.self) { channel in
+                            Text("SDI channel \(channel)").tag(channel)
+                        }
+                    }
+                    .disabled(engine.isCaptioning)
+                    Picker("Language", selection: $engine.captionLanguage) {
+                        ForEach(0..<LiveCaptioner.languages.count, id: \.self) { index in
+                            Text(LiveCaptioner.languages[index].name).tag(LiveCaptioner.languages[index].id)
+                        }
+                    }
+                    .disabled(engine.isCaptioning)
+                    HStack {
+                        Button(engine.isCaptioning ? "Stop Captioning" : "Start Captioning") {
+                            engine.toggleCaptioning()
+                        }
+                        .disabled(!engine.isRecording && !engine.isCaptioning)
+                        if engine.isCaptioning || engine.liveCaptionCount > 0 {
+                            Text("\(engine.liveCaptionCount) captions")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !engine.captionStatus.isEmpty {
+                        Text(engine.captionStatus).font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("Captions are added to the recording in progress as people speak, timed to when the words were said. Players get them within about a second and can edit them. A “Captions start” marker goes where captioning begins. Companion can start and stop captioning; stopping the recording stops it too.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(LiveCaptioner.unsupportedReason)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
             CollapsibleSection("Network", key: "network") {
                 Text(engine.serverStatus).font(.caption)
                 Text("\(engine.connectedPlayers) open connection(s)").font(.caption).foregroundStyle(.secondary)

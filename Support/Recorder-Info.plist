@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.9</string>
+	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>16</string>
+	<string>17</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -30,6 +30,8 @@
 	<string>NSApplication</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Timeshift Recorder shares recordings with Timeshift Player on your local network.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Timeshift Recorder turns the speech in the recording into captions on this Mac.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_timeshift._tcp</string>

@@ -16,6 +16,8 @@ import TimeshiftCore
 ///   GET or POST  /api/transport/start
 ///   GET or POST  /api/captions/burn-in/on | off | toggle
 ///   GET or POST  /api/captions/key/on | off | toggle
+///   GET or POST  /api/markers/add?preset=<name|number|id> | label=<text>[&color=red][&offset=-5]
+///   GET          /api/presets                           no header needed
 ///
 /// Every action needs the header X-Timeshift-Client (any value), so a web page can't press
 /// buttons on the Player. Each action answers with the same status as /api/status.
@@ -54,6 +56,9 @@ final class PlayerControlServer {
         if parts == ["api", "status"] {
             return onMain { .encode($0.controlStatus()) }
         }
+        if parts == ["api", "presets"] {
+            return onMain { .encode($0.presets) }
+        }
         guard !(request.clientName ?? "").isEmpty else {
             return .error(403, "Add the header X-Timeshift-Client (any name) to control the Player")
         }
@@ -83,6 +88,23 @@ final class PlayerControlServer {
             case "captions/key/toggle": model.setKeyOutput(!model.keyOutputEnabled)
             default: return .error(404, "Unknown action")
             }
+            return nil
+        }
+
+        if action == "markers/add" {
+            guard model.currentSession != nil else { return .error(409, "No recording is open on the Player") }
+            guard model.canEdit else { return .error(409, "Markers can't be added to this recording on the Player") }
+            var label = q["label"]
+            var color = q["color"]
+            if let key = q["preset"], !key.isEmpty {
+                guard let preset = model.preset(matching: key) else { return .error(404, "Unknown preset \(key)") }
+                label = (label?.isEmpty ?? true) ? preset.label : label
+                color = color ?? preset.color
+            }
+            guard let label, !label.isEmpty else { return .error(400, "Give a label or a preset, like preset=Sermon%20start") }
+            let offset = q["offset"].flatMap(Double.init) ?? 0
+            let frame = model.positionFrame + Int((offset * (model.currentSession?.fps ?? 30)).rounded())
+            model.addMarker(label: label, color: color ?? "blue", frame: frame)
             return nil
         }
 

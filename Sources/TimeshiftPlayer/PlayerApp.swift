@@ -72,9 +72,26 @@ struct PlayerView: View {
             HSplitView {
             VStack(spacing: 12) {
                 PreviewView(sink: model.preview)
-                    .overlay(CaptionOverlay(caption: model.activeCaption, style: model.captionStyle))
+                    .overlay(CaptionOverlay(caption: model.showPreviewCaptions ? model.activeCaption : nil,
+                                            style: model.captionStyle))
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topLeading) {
+                        Button {
+                            model.showPreviewCaptions.toggle()
+                        } label: {
+                            Label(model.showPreviewCaptions ? "Preview CC on" : "Preview CC off",
+                                  systemImage: model.showPreviewCaptions ? "captions.bubble.fill" : "captions.bubble")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 8).padding(.vertical, 4)
+                                .background(Color.black.opacity(model.showPreviewCaptions ? 0.6 : 0.35))
+                                .foregroundStyle(.white.opacity(model.showPreviewCaptions ? 1 : 0.7))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                        .help("Show or hide captions on this preview only. The program output and key output don't change.")
+                    }
                     .overlay(alignment: .topTrailing) {
                         if model.outputActive {
                             Label("ON AIR OUTPUT", systemImage: "dot.radiowaves.left.and.right")

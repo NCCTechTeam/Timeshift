@@ -228,8 +228,16 @@ private struct SRTImportSheet: View {
                 Text("The start of the recording").tag(PlayerModel.SRTAnchor.recordingStart)
                 Text("The current playhead").tag(PlayerModel.SRTAnchor.playhead)
                 Text("A time of day").tag(PlayerModel.SRTAnchor.timeOfDay)
+                Text("The “Captions start” marker").tag(PlayerModel.SRTAnchor.captionsStartMarker)
             }
             .pickerStyle(.radioGroup)
+            if anchor == .captionsStartMarker {
+                Text(model.captionsStartMarker.map {
+                    "Lines up with the marker at \(TimeFormat.timecode(frame: $0.frame, nominalFPS: model.currentSession?.nominalFPS ?? 30)). Use this for an SRT that started when the Recorder's captioning did, such as one from Live Captions started on the same Companion button."
+                } ?? "This recording has no “Captions start” marker. The Recorder adds one when its captioning starts.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
             if anchor == .timeOfDay {
                 DatePicker("Time of day", selection: $timeOfDay, displayedComponents: .hourAndMinute)
                 Text("For example, the time Live Captions started. Use the shift below for seconds.").font(.caption).foregroundStyle(.secondary)
@@ -242,6 +250,11 @@ private struct SRTImportSheet: View {
                 Text("seconds (negative = earlier)").foregroundStyle(.secondary)
             }
             Toggle("Replace existing captions", isOn: $replace)
+            if replace && !model.captions.isEmpty {
+                Text("This removes the \(model.captions.count) captions already on this recording, including any the Recorder is adding live.")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }

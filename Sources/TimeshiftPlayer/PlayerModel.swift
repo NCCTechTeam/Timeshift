@@ -81,6 +81,10 @@ final class PlayerModel: ObservableObject {
     @Published var captions: [Caption] = []
     @Published var activeCaption: Caption?
     @Published var unsentCaptionChanges = 0
+    /// Captions drawn over the on-screen preview. Only affects this Mac's screen, never the SDI outputs.
+    @Published var showPreviewCaptions = UserDefaults.standard.object(forKey: "showPreviewCaptions") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPreviewCaptions, forKey: "showPreviewCaptions") }
+    }
     @Published var captionStyle = CaptionStyle.load() {
         didSet {
             captionStyle.save()
@@ -948,16 +952,25 @@ final class PlayerModel: ObservableObject {
 
     // MARK: Markers
 
-    func addMarker(label: String, color: String) {
+    /// Adds a marker at the playhead, or at `frame` when given (Companion's offset).
+    func addMarker(label: String, color: String, frame: Int? = nil) {
         guard canEdit else { return }
+        let at = max(0, frame ?? positionFrame)
         if let annotations {
-            annotations.addMarker(Marker(frame: positionFrame, label: label, color: MarkerColor.normalized(color),
+            annotations.addMarker(Marker(frame: at, label: label, color: MarkerColor.normalized(color),
                                          author: MachineIdentity.name, authorID: MachineIdentity.id))
             markers = annotations.markers
             return
         }
-        markerSync?.addMarker(label: label, color: color, frame: positionFrame)
+        markerSync?.addMarker(label: label, color: color, frame: at)
         refreshMarkers()
+    }
+
+    /// A preset by id, by number (1 = first) or by name, like the Recorder's /api/markers/add.
+    func preset(matching key: String) -> MarkerPreset? {
+        if let byID = presets.first(where: { $0.id == key }) { return byID }
+        if let number = Int(key), number >= 1, number <= presets.count { return presets[number - 1] }
+        return presets.first { $0.label.caseInsensitiveCompare(key) == .orderedSame }
     }
 
     func addMarker(preset: MarkerPreset) { addMarker(label: preset.label, color: preset.color) }
@@ -1066,7 +1079,15 @@ final class PlayerModel: ObservableObject {
     }
 
     enum SRTAnchor: Hashable {
-        case recordingStart, playhead, timeOfDay
+        case recordingStart, playhead, timeOfDay, captionsStartMarker
+    }
+
+    /// The "Captions start" marker an SRT lines up with: the latest one at or before the playhead,
+    /// otherwise the first one. The Recorder adds it where its live captioning begins.
+    var captionsStartMarker: Marker? {
+        let found = markers.filter { $0.label.caseInsensitiveCompare("Captions start") == .orderedSame }
+            .sorted { $0.frame < $1.frame }
+        return found.last { $0.frame <= positionFrame } ?? found.first
     }
 
     /// Imports an SRT. Its 00:00:00 is placed at the anchor, then moved by `offsetSeconds`.
@@ -1083,6 +1104,9 @@ final class PlayerModel: ObservableObject {
             zeroSeconds = 0
         case .playhead:
             zeroSeconds = Double(positionFrame) / session.fps
+        case .captionsStartMarker:
+            guard let marker = captionsStartMarker else { return "This recording has no “Captions start” marker." }
+            zeroSeconds = Double(marker.frame) / session.fps
         case .timeOfDay:
             // Use the chosen time on the day the recording started.
             let calendar = Calendar.current
